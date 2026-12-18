@@ -24,7 +24,7 @@ public sealed class OrbitView : Grid
 
     public OrbitView()
     {
-        Background = new LinearGradientBrush(Color.FromRgb(37, 56, 70), Color.FromRgb(16, 29, 42), 90);
+        Background = new LinearGradientBrush(Color.FromRgb(52, 55, 60), Color.FromRgb(28, 30, 33), 90);
         Focusable = true;
         Children.Add(viewport);
         viewport.Camera = camera;

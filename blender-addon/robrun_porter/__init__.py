@@ -1,6 +1,6 @@
-bl_info = {"name": "Rob Run Porter", "author": "Ilm", "version": (0, 2, 0), "blender": (4, 2, 0),
+bl_info = {"name": "Rob The Run", "author": "Ilm", "version": (0, 2, 0), "blender": (4, 2, 0),
            "location": "3D View > Sidebar > Rob Run",
-           "category": "Import-Export", "description": "Receives Rob Run models and characters from the Rob Run Porter app"}
+           "category": "Import-Export", "description": "Receives Rob Run models and characters from the Rob The Run app"}
 
 import bpy, json, os, queue, socket, threading, traceback
 from . import lib
@@ -47,7 +47,7 @@ def _tick():
                 A = json.load(open(os.path.join(d, 'scene.json'))).get('anim')
                 if A: lib.animate(info, ao, A)
             STATE['last'] = job['name']; STATE['error'] = ''
-            print('[Rob Run Porter] imported', tag)
+            print('[Rob The Run] imported', tag)
         except Exception as e:
             STATE['error'] = str(e)[:200]; traceback.print_exc()
         try: _redraw()
@@ -56,7 +56,7 @@ def _tick():
 
 
 class RRP_PT_panel(bpy.types.Panel):
-    bl_label = 'Rob Run Porter'; bl_space_type = 'VIEW_3D'; bl_region_type = 'UI'; bl_category = 'Rob Run'
+    bl_label = 'Rob The Run'; bl_space_type = 'VIEW_3D'; bl_region_type = 'UI'; bl_category = 'Rob Run'
 
     def draw(self, context):
         col = self.layout.column()
@@ -64,7 +64,7 @@ class RRP_PT_panel(bpy.types.Panel):
                   icon='CHECKMARK' if STATE['listening'] else 'ERROR')
         if STATE['last']: col.label(text='Last import: ' + STATE['last'])
         if STATE['error']: col.label(text=STATE['error'], icon='ERROR')
-        col.separator(); col.label(text='Open the app: Start Rob Run Porter.bat')
+        col.separator(); col.label(text='Open the app: Rob The Run.exe')
 
 
 def register():

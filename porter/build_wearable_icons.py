@@ -185,7 +185,7 @@ def main(target):
              if part.get("id") and part["slot"] != "other" and part["name"] != "no_keychain"}
     sprite_bundles = ("ui-skincenter-icons_assets_mask.bundle", "ui-skincenter-icons_assets_keychain.bundle")
     sprites = {}
-    for bundle in sprite_bundles:
+    for bundle in (b for b in sprite_bundles if b in deps):  # renamed in newer game builds: drawn instead
         env = UnityPy.load(*(str(bundles / dep) for dep in deps[bundle]))
         for obj in env.objects:
             if obj.type.name == "Sprite":

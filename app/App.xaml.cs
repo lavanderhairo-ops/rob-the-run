@@ -16,7 +16,7 @@ public partial class App : Application
             instance = new Mutex(true, mutexName, out bool firstInstance);
             if (!firstInstance)
             {
-                MessageBox.Show("Rob Run Porter is already open.", "Rob Run Porter", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show("Rob The Run is already open.", "Rob The Run", MessageBoxButton.OK, MessageBoxImage.Information);
                 Shutdown();
                 return;
             }
@@ -25,8 +25,9 @@ public partial class App : Application
             {
                 // The setup dialog is the only window for now; keep the app alive when it closes.
                 ShutdownMode = ShutdownMode.OnExplicitShutdown;
-                var python = Library.LocatePythonAsync(paths.Source, CancellationToken.None).GetAwaiter().GetResult();
+                var python = Task.Run(() => Library.LocatePythonAsync(paths.Source, CancellationToken.None)).GetAwaiter().GetResult();
                 var setup = new SetupWindow(paths, reason, python);
+                DarkTitleBar.Apply(setup);
                 if (setup.ShowDialog() != true)
                 {
                     Shutdown();
@@ -47,7 +48,7 @@ public partial class App : Application
                 File.WriteAllText(Path.Combine(directory, "startup.log"), problem.ToString());
             }
             else
-                MessageBox.Show(problem.Message, "Rob Run Porter", MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBox.Show(problem.Message, "Rob The Run", MessageBoxButton.OK, MessageBoxImage.Error);
             Shutdown(1);
         }
     }
@@ -58,3 +59,19 @@ public partial class App : Application
         base.OnExit(e);
     }
 }
+
+internal static class DarkTitleBar
+{
+    [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
+    static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+
+    /// <summary>Dark window frame on Windows 10 (20H1+) and 11.</summary>
+    public static void Apply(System.Windows.Window window) => window.SourceInitialized += (_, _) =>
+    {
+        int on = 1;
+        var handle = new System.Windows.Interop.WindowInteropHelper(window).Handle;
+        if (DwmSetWindowAttribute(handle, 20, ref on, sizeof(int)) != 0)
+            DwmSetWindowAttribute(handle, 19, ref on, sizeof(int));
+    };
+}
+

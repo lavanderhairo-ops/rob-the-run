@@ -1,9 +1,9 @@
-ROB RUN PORTER
-==============
+ROB THE RUN
+===========
 
 Bring Rob Run models, characters and map areas into Blender.
 
-Rob Run Porter is a fan-made tool. It is not made by, endorsed by or affiliated with the makers of Rob Run.
+Rob The Run is a fan-made tool. It is not made by, endorsed by or affiliated with the makers of Rob Run.
 It contains NO game content. It reads the models from YOUR OWN Rob Run install, on your own PC.
 It only reads game files. It never starts, changes or connects to the game.
 
@@ -21,14 +21,14 @@ INSTALL
 -------
 1. Unzip this folder anywhere you like, for example Documents\RobRunPorter.
    Keep everything inside together.
-2. Open "Rob Run Porter.exe".
+2. Open "Rob The Run.exe".
 3. First start: the app finds Rob Run automatically (or click Change... and pick the folder that has
    ROB RUN.exe in it). Click "Read game files". This takes a few minutes and happens again only after
    a Rob Run update.
 
 Blender add-on (needed for "Send to Blender"):
 1. In Blender: Edit > Preferences > Add-ons > the drop-down arrow at the top right > Install from Disk.
-2. Choose blender-addon\robrun_porter_addon.zip from this folder and enable "Rob Run Porter".
+2. Choose blender-addon\robrun_porter_addon.zip from this folder and enable "Rob The Run".
 3. In the 3D View press N and open the "Rob Run" tab. It should say "Listening for the app".
 
 

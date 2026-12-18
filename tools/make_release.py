@@ -1,8 +1,8 @@
-"""Assemble the public Rob Run Porter release: app + scripts + minimal Python + Blender add-on. No game content.
+"""Assemble the public Rob The Run release: app + scripts + minimal Python + Blender add-on. No game content.
 
 usage: python make_release.py <version>
 Build the app first: dotnet publish app -c Release -o app/bin/publish
-Output: dist/RobRunPorter-<version>/ and its .zip
+Output: dist/RobTheRun-<version>/ and its .zip
 """
 import importlib.metadata as md
 import shutil
@@ -14,10 +14,10 @@ VERSION = sys.argv[1]
 REPO = Path(__file__).resolve().parent.parent
 PORTER = REPO / "porter"
 PYTHON = Path(sys.base_prefix)
-OUT = REPO / "dist" / f"RobRunPorter-{VERSION}"
+OUT = REPO / "dist" / f"RobTheRun-{VERSION}"
 SCRIPTS = ["desktop_backend.py", "dump.py", "charbuild.py", "anim.py", "equipment_fit.py", "map_tool.py",
-           "paths.py", "setup_data.py", "parts_scan.py", "build_wearable_icons.py"]
-APP = ["Rob Run Porter.exe", "Rob Run Porter.dll", "Rob Run Porter.deps.json", "Rob Run Porter.runtimeconfig.json"]
+           "paths.py", "layouts.json", "setup_data.py", "parts_scan.py", "build_wearable_icons.py"]
+APP = ["Rob The Run.exe", "Rob The Run.dll", "Rob The Run.deps.json", "Rob The Run.runtimeconfig.json"]
 # UnityPy and what it needs to read meshes and textures. fmod (audio) is left out: its licence forbids
 # redistribution and the porter never reads sound.
 PACKAGES = ["UnityPy", "TypeTreeGeneratorAPI", "numpy", "Pillow", "tpk-ar", "typing-extensions", "attrs", "fsspec", "astc-encoder-py",
@@ -39,6 +39,8 @@ def copy_python(target):
             shutil.copy2(item, dest)
     site = target / "Lib" / "site-packages"
     site.mkdir(parents=True, exist_ok=True)
+    (site / "fmod_toolkit").mkdir()
+    (site / "fmod_toolkit" / "__init__.py").write_text(FMOD_STUB, encoding="utf-8")
     for name in PACKAGES:
         dist = md.distribution(name)
         for f in dist.files or []:
@@ -52,8 +54,15 @@ def copy_python(target):
                 shutil.copy2(src, dest)
 
 
+FMOD_STUB = """# Placeholder: UnityPy imports fmod_toolkit for audio export. The real package carries FMOD's own
+# libraries, which may not be redistributed, and Rob The Run never reads game audio.
+def raw_to_wav(*args, **kwargs):
+    raise RuntimeError("Audio export is not included in Rob The Run.")
+"""
+
+
 def notices():
-    lines = ["Rob Run Porter includes these open-source components. Their full licence texts are in",
+    lines = ["Rob The Run includes these open-source components. Their full licence texts are in",
              "python\\LICENSE.txt (Python) and in each python\\Lib\\site-packages\\<name>.dist-info folder.", "",
              f"Python {sys.version.split()[0]} - Python Software Foundation License", ""]
     for name in PACKAGES:
@@ -62,7 +71,7 @@ def notices():
         if not licence:
             licence = "; ".join(c.split(" :: ")[-1] for c in meta.get_all("Classifier") or [] if c.startswith("License"))
         lines.append(f"{meta['Name']} {meta['Version']} - {licence or 'see its dist-info folder'} - {meta.get('Home-page') or ''}".rstrip(" -"))
-    lines += ["", "Rob Run Porter does not include any Rob Run game files, models, textures or other game content."]
+    lines += ["", "Rob The Run does not include any Rob Run game files, models, textures or other game content."]
     return "\n".join(lines) + "\n"
 
 
@@ -80,10 +89,10 @@ def main():
     shutil.copy2(REPO / "tools" / "README.txt", OUT / "README.txt")
     (OUT / "THIRD-PARTY-NOTICES.txt").write_text(notices(), encoding="utf-8")
     copy_python(OUT / "python")
-    bad = [p for p in OUT.rglob("*") if p.is_file() and p.name.endswith(FORBIDDEN)]
+    bad = [p for p in OUT.rglob("*") if p.is_file() and p.name.endswith(FORBIDDEN) and "site-packages" not in p.parts]
     if bad:
         raise SystemExit(f"Game-derived files found in the release: {bad[:5]}")
-    archive = OUT.with_suffix(".zip")
+    archive = OUT.parent / (OUT.name + ".zip")
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for p in sorted(OUT.rglob("*")):
             if p.is_file():

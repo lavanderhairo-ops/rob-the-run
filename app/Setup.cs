@@ -61,7 +61,7 @@ internal sealed record PorterPaths(string Source, string Data, string Bundles)
         var source = Path.GetFullPath(Library.Option(args, "--source") ??
             new[] { Path.Combine(exe, "porter"), exe, Path.Combine(exe, ".."), Path.Combine(exe, "..", "..") }
                 .FirstOrDefault(p => File.Exists(Path.Combine(p, "desktop_backend.py"))) ??
-            throw new IOException("Keep Rob Run Porter.exe beside its porter folder."));
+            throw new IOException("Keep the app beside its porter folder."));
         // Developer layout: catalogs beside the scripts and copied bundles one folder up.
         bool developer = Library.Option(args, "--data") == null && File.Exists(Path.Combine(source, "index.json")) &&
             !File.Exists(Path.Combine(exe, "porter", "desktop_backend.py"));
@@ -86,7 +86,7 @@ internal sealed record PorterPaths(string Source, string Data, string Bundles)
         reason = "";
         if (!Directory.Exists(Bundles)) { reason = "Rob Run wasn’t found."; return false; }
         foreach (var file in new[] { "index.json", "parts.json", "clips.json", "cabmap.json" })
-            if (!File.Exists(Path.Combine(Data, file))) { reason = "First start: the porter needs to read your game files once."; return false; }
+            if (!File.Exists(Path.Combine(Data, file)) && !(file == "cabmap.json" && File.Exists(Path.Combine(Data, "..", file)))) { reason = "First start: the porter needs to read your game files once."; return false; }
         var stamp = Path.Combine(Data, "setup.json");
         if (!File.Exists(stamp))
             return true; // developer data made by the older scripts
@@ -114,7 +114,7 @@ internal sealed class SetupWindow : Window
     readonly Button browse = new() { Content = "Change…", Padding = new Thickness(12, 4, 12, 4) };
     readonly Button start = new() { Content = "Read game files", Padding = new Thickness(16, 6, 16, 6), IsDefault = true };
     readonly ProgressBar bar = new() { Height = 10, Margin = new Thickness(0, 16, 0, 6), Maximum = 1 };
-    readonly TextBlock step = new() { Foreground = Brushes.DimGray, TextWrapping = TextWrapping.Wrap };
+    readonly TextBlock step = new() { Foreground = new SolidColorBrush(Color.FromRgb(0xA2, 0xAC, 0xB7)), TextWrapping = TextWrapping.Wrap };
     readonly string python;
     Process? worker;
     public bool Done { get; private set; }
@@ -123,11 +123,13 @@ internal sealed class SetupWindow : Window
     {
         this.paths = paths;
         this.python = python;
-        Title = "Rob Run Porter setup";
+        Title = "Rob The Run setup";
         Width = 620;
         SizeToContent = SizeToContent.Height;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         ResizeMode = ResizeMode.NoResize;
+        Background = new SolidColorBrush(Color.FromRgb(0x2B, 0x2E, 0x33));
+        Foreground = new SolidColorBrush(Color.FromRgb(0xE4, 0xE7, 0xEB));
         message.Text = reason + "\n\nThe porter reads models straight from your own Rob Run install. It only reads the files; " +
             "it never changes the game. This takes a few minutes and happens again only after a game update.";
         var row = new DockPanel { LastChildFill = true };
@@ -141,7 +143,7 @@ internal sealed class SetupWindow : Window
             Margin = new Thickness(22),
             Children =
             {
-                new TextBlock { Text = "Set up Rob Run Porter", FontSize = 20, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 10) },
+                new TextBlock { Text = "Set up Rob The Run", FontSize = 20, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 10) },
                 message,
                 new TextBlock { Text = "Rob Run game folder", FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 4) },
                 row, bar, step, buttons

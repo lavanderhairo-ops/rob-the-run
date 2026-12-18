@@ -30,6 +30,7 @@ public partial class MainWindow : Window
     {
         this.library = library;
         InitializeComponent();
+        DarkTitleBar.Apply(this);
         slots = new()
         {
             ["body"] = Body, ["head"] = Head, ["hair"] = Hair, ["beard"] = Beard,
@@ -480,7 +481,7 @@ public partial class MainWindow : Window
     }
 
     void ShowSetup(object sender, RoutedEventArgs e) => MessageBox.Show(this,
-        "Open Blender and enable the Rob Run Porter add-on. In the 3D View, press N and open the Rob Run tab. " +
+        "Open Blender and enable the Rob The Run add-on. In the 3D View, press N and open the Rob Run tab. " +
         "It should say “Listening for the app.”\n\nIf you need to install it, use Blender’s Add-ons preferences and " +
         "choose Install from Disk. Select robrun_porter_addon.zip from the porter folder.\n\n" +
         "After sending a model, check Last import in that panel.",

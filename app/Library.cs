@@ -382,7 +382,7 @@ internal sealed partial class Library
         }
         catch (Exception problem) when (problem is SocketException or IOException or OperationCanceledException)
         {
-            throw new IOException("Blender didn’t receive the export. Open Blender and enable the Rob Run Porter add-on, then retry.", problem);
+            throw new IOException("Blender didn’t receive the export. Open Blender and enable the Rob The Run add-on, then retry.", problem);
         }
     }
 }

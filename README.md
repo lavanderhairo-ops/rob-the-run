@@ -1,4 +1,4 @@
-# Rob Run Porter
+# Rob The Run
 
 Bring Rob Run models, characters and map areas into Blender.
 
@@ -7,7 +7,7 @@ Fan-made tool. Not made by, endorsed by or affiliated with the makers of Rob Run
 (read-only) and builds its catalogs on your PC the first time it starts.
 
 ## Download
-Get the zip from [Releases](../../releases), unzip it and open `Rob Run Porter.exe`.
+Get the zip from [Releases](../../releases), unzip it and open `Rob The Run.exe`.
 How to install the Blender add-on and use the app: [tools/README.txt](tools/README.txt).
 
 ## What's here
