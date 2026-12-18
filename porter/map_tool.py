@@ -6,6 +6,7 @@ usage (one-shot, JSON on stdin, JSON on stdout; called by desktop_backend.py):
   map-export {same} -> scene package folder (+ preview) for the area
 """
 import hashlib
+import threading
 import json
 import os
 import pickle
@@ -279,6 +280,7 @@ class MapCache:
         self.textures.mkdir(exist_ok=True)
         self.source = source
         self._env = None
+        self.lock = threading.RLock()  # the warm-up thread and exports share one UnityPy environment
         self.mats = {}
         self.colors = {}
 
@@ -287,6 +289,19 @@ class MapCache:
         if self._env is None:
             self._env = open_map(self.source, self.key)
         return self._env
+
+    def warm(self):
+        """Open the map's bundles and every bundle they point at, so the first area export is quick."""
+        with self.lock:
+            env = self.env
+            seen = set()
+            for f in list(env.cabs.values()):
+                for ext in getattr(f, 'externals', None) or []:
+                    name = getattr(ext, 'path', None) or getattr(ext, 'name', None)
+                    if name and name not in seen:
+                        seen.add(name)
+                        try: env.find_file(name)
+                        except Exception: pass
 
     def mesh(self, ref, name):
         """Return the absolute npz path without the extension, as scene.json "mesh" wants it."""
@@ -506,6 +521,8 @@ def overview(source, cache, key):
         render_overview(index, store_for(source, cache, key), picture)
     if not box_file.is_file():
         boxes(index, box_file)
+    store = store_for(source, cache, key)
+    threading.Thread(target=store.warm, daemon=True).start()  # while the user drags a box
     return {"overview": str(picture), "boxes": str(box_file), "frame": index["frame"], "plots": plot_spots(index),
             "houses": HOUSES, "fences": FENCES}
 
@@ -530,6 +547,11 @@ def export(source, cache, job, folder):
     key = job["map"]
     index, _ = load_index(source, cache, key)
     store = store_for(source, cache, key)
+    with store.lock:
+        return _export(source, cache, job, folder, key, index, store)
+
+
+def _export(source, cache, job, folder, key, index, store):
     chosen = select(index, job["rect"], job.get("ground", True), job.get("props", True), job.get("clutter", True))
     nodes = index["nodes"]
     keep = set()

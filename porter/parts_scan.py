@@ -54,7 +54,7 @@ for b, o in scan_objects():
     elif has('nakedviewdescription'): slot = 'naked'
     elif has('fhair', 'character-hair'): slot = 'hair'
     elif has('beard'): slot = 'beard'
-    elif has('character-mask', 'facemask'): slot = 'mask'
+    elif has('character-mask', 'facemask', 'masksviewdescription'): slot = 'mask'
     elif has('keychain'): slot = 'keychain'
     else: slot = 'other'
     female = nm.lower().startswith('f_') or has('woman', 'fbodies', 'fheads', 'fhair', 'f_naked', 'f_prison')
