@@ -44,7 +44,7 @@ def write_json(path, value):
 def scan(bundles, data):
     import UnityPy
     files = sorted(f.name for f in bundles.glob("*.bundle"))
-    cab2bun, bun_ext, items, clip_names = {}, {}, [], {}
+    cab2bun, bun_ext, items, clip_names, scenes = {}, {}, [], {}, {}
     t0 = time.time()
     for i, f in enumerate(files):
         progress(i, len(files), f"Reading game files ({i + 1} of {len(files)})")
@@ -62,6 +62,8 @@ def scan(bundles, data):
         bun_ext[f] = sorted(ext)
         before = len(items)
         for path in env.container.keys():
+            if path.lower().endswith(".unity"):
+                scenes[path] = f
             if path.lower().endswith((".prefab", ".fbx")) and "/Animations/" not in path:
                 parts = path.split("/")
                 items.append({"path": path, "name": os.path.splitext(parts[-1])[0], "bundle": f,
@@ -101,6 +103,7 @@ def scan(bundles, data):
     name_hashed(items, deps)
     write_json(data / "index.json", {"items": items, "deps": deps})
     write_json(data / "cabmap.json", cab2bun)
+    write_json(data / "scenes.json", scenes)
     playable = sorted({c for b in deps.get(PLAYER_BUNDLE, []) for c in clip_names.get(b, [])})
     write_json(data / "clips.json", playable)
     print(f"index: {len(items)} items, {len(playable)} clips, {time.time() - t0:.0f}s", file=sys.stderr, flush=True)
@@ -158,7 +161,7 @@ def main():
     run_script("parts_scan.py")
     progress(2, 3, "Drawing pictures for the character builder")
     run_script("build_wearable_icons.py", "--out", data / "wearable-icons.zip")
-    write_json(data / "setup.json", {"version": 2, "game": fingerprint(bundles), "seconds": round(time.time() - t0)})
+    write_json(data / "setup.json", {"version": 3, "game": fingerprint(bundles), "seconds": round(time.time() - t0)})
     progress(3, 3, "Done")
 
 

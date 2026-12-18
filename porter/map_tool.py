@@ -1,4 +1,4 @@
-"""Rob Run maps: index a map scene, draw a top-down overview, and export a chosen area.
+﻿"""Rob Run maps: index a map scene, draw a top-down overview, and export a chosen area.
 
 usage (one-shot, JSON on stdin, JSON on stdout; called by desktop_backend.py):
   map-list   -> maps with their overview picture and bounds
@@ -23,17 +23,35 @@ INDEX_VERSION = 3
 CLUTTER_SIZE = 1.2  # metres: anything whose largest side is under this is "small clutter"
 
 MAPS = {
-    "hub": {"label": "Lenny's Motel", "bundles": ["location-hub_standalone_scenes_all.bundle"]},
+    "city": {"label": "Looty Bay", "bundles": [], "scenes": "Locations/City_Standalone/"},
+    "hub": {"label": "Lenny's Motel", "bundles": ["location-hub_standalone_scenes_all.bundle"],
+            "scenes": "Locations/Hub_Standalone/"},
     "settlement": {"label": "Settlement",
                    "bundles": ["location-settlement-standalone_scenes_settlementadditive_standalone.bundle",
-                               "location-settlement-standalone_scenes_settlement_standalone.bundle"]},
-    "settlement2": {"label": "Settlement 2", "bundles": ["location-settlement2-standalone_scenes_all.bundle"]},
-    "prison": {"label": "Prison", "bundles": ["location-prison-standalone_scenes_all.bundle"]},
-    "sectorcenter": {"label": "Sector Center", "bundles": ["location-sectorcenter-standalone_scenes_all.bundle"]},
+                               "location-settlement-standalone_scenes_settlement_standalone.bundle"],
+                   "scenes": "Locations/Settlement_Standalone/"},
+    "settlement2": {"label": "Settlement 2", "bundles": ["location-settlement2-standalone_scenes_all.bundle"],
+                    "scenes": "Locations/Settlement2_Standalone/"},
+    "prison": {"label": "Prison", "bundles": ["location-prison-standalone_scenes_all.bundle"],
+               "scenes": "Locations/Prison_Standalone/"},
+    "sectorcenter": {"label": "Sector Center", "bundles": ["location-sectorcenter-standalone_scenes_all.bundle"],
+                     "scenes": "Locations/SectorCenter_Standalone/"},
     "global": {"label": "Global map", "bundles": ["space-global_scenes_all.bundle"]},
     "mainmenu": {"label": "Main menu", "bundles": ["space-mainmenu_scenes_all.bundle"]},
     "realm": {"label": "Realm", "bundles": ["space-realm_scenes_all.bundle"]},
 }
+
+
+def map_bundles(key):
+    """Scene bundles of a map. Game updates rename some bundles to hashes, so fall back to the scene
+    paths recorded by setup (scenes.json: scene path -> bundle)."""
+    info = MAPS[key]
+    found = [b for b in info["bundles"] if (paths.BUNDLES / b).is_file()]
+    if found or "scenes" not in info:
+        return found
+    scenes_file = paths.DATA / "scenes.json"
+    scenes = json.loads(scenes_file.read_text(encoding="utf-8")) if scenes_file.is_file() else {}
+    return sorted({b for scene, b in scenes.items() if info["scenes"] in scene and (paths.BUNDLES / b).is_file()})
 
 
 def trs(p, r, s):
@@ -107,7 +125,7 @@ def collect(t, parent, active, nodes, renderers, lod_skip):
 def build_index(source, key):
     env, bundles = environment(source)
     scene_files = []
-    for name in MAPS[key]["bundles"]:
+    for name in map_bundles(key):
         bundle = env.load_file(str(bundles / name))
         scene_files += [f for f in bundle.files.values() if hasattr(f, "objects")]
     nodes, renderers, lod_skip = [], [], set()
@@ -232,7 +250,7 @@ def load_index(source, cache, key):
 
 def open_map(source, key):
     env, bundles = environment(source)
-    for name in MAPS[key]["bundles"]:
+    for name in map_bundles(key):
         env.load_file(str(bundles / name))
     return env
 
@@ -495,7 +513,8 @@ def overview(source, cache, key):
 def map_list(source, cache):
     out = []
     for key, info in MAPS.items():
-        out.append({"key": key, "label": info["label"]})
+        if map_bundles(key):  # only maps this game version has
+            out.append({"key": key, "label": info["label"]})
     return {"maps": out}
 
 

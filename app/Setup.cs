@@ -93,7 +93,7 @@ internal sealed record PorterPaths(string Source, string Data, string Bundles)
         try
         {
             var stampRoot = JsonDocument.Parse(File.ReadAllText(stamp)).RootElement;
-            if (!stampRoot.TryGetProperty("version", out var version) || version.GetInt32() < 2)
+            if (!stampRoot.TryGetProperty("version", out var version) || version.GetInt32() < 3)
             {
                 reason = "This version of the app reads the game files a bit differently, so it needs to read them once more.";
                 return false;
