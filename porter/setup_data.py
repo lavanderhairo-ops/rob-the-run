@@ -158,7 +158,7 @@ def main():
     run_script("parts_scan.py")
     progress(2, 3, "Drawing pictures for the character builder")
     run_script("build_wearable_icons.py", "--out", data / "wearable-icons.zip")
-    write_json(data / "setup.json", {"version": 1, "game": fingerprint(bundles), "seconds": round(time.time() - t0)})
+    write_json(data / "setup.json", {"version": 2, "game": fingerprint(bundles), "seconds": round(time.time() - t0)})
     progress(3, 3, "Done")
 
 

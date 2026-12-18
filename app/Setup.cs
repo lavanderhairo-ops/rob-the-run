@@ -92,7 +92,13 @@ internal sealed record PorterPaths(string Source, string Data, string Bundles)
             return true; // developer data made by the older scripts
         try
         {
-            var game = JsonDocument.Parse(File.ReadAllText(stamp)).RootElement.GetProperty("game");
+            var stampRoot = JsonDocument.Parse(File.ReadAllText(stamp)).RootElement;
+            if (!stampRoot.TryGetProperty("version", out var version) || version.GetInt32() < 2)
+            {
+                reason = "This version of the app reads the game files a bit differently, so it needs to read them once more.";
+                return false;
+            }
+            var game = stampRoot.GetProperty("game");
             var files = Directory.GetFiles(Bundles, "*.bundle").Select(f => new FileInfo(f)).ToArray();
             if (game.GetProperty("count").GetInt32() != files.Length || game.GetProperty("bytes").GetInt64() != files.Sum(f => f.Length))
             {
