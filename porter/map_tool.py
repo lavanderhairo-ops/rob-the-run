@@ -20,7 +20,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import paths
 
-INDEX_VERSION = 3
+INDEX_VERSION = 4
+# Unity's built-in meshes live in 'unity default resources', not in the game bundles (path ids are Unity's).
+BUILTIN_MESHES = {10202: "Cube"}
 CLUTTER_SIZE = 1.2  # metres: anything whose largest side is under this is "small clutter"
 
 MAPS = {
@@ -89,6 +91,39 @@ def ref_key(ptr):
     return obj.assets_file.name, obj.path_id
 
 
+def mesh_key(ptr):
+    try:
+        return ref_key(ptr)
+    except Exception:
+        if ptr.m_PathID in BUILTIN_MESHES:
+            return "builtin", ptr.m_PathID
+        raise
+
+
+def mat_key(ptr):
+    if not ptr.m_PathID:
+        return None
+    try:
+        return ref_key(ptr)
+    except Exception:
+        return None  # built-in default material: plain grey
+
+
+def builtin_cube():
+    f = [((0, 0, 1), (0, 1, 0)), ((0, 0, -1), (0, 1, 0)), ((1, 0, 0), (0, 1, 0)),
+         ((-1, 0, 0), (0, 1, 0)), ((0, 1, 0), (0, 0, 1)), ((0, -1, 0), (0, 0, 1))]
+    v, n, uv, t = [], [], [], []
+    for nrm, up in f:
+        nrm, up = np.array(nrm, float), np.array(up, float)
+        side = np.cross(up, nrm)
+        base = len(v)
+        for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+            v.append(0.5 * (nrm + a * side + b * up)); n.append(nrm); uv.append(((a + 1) / 2, (b + 1) / 2))
+        t += [(base, base + 1, base + 2), (base, base + 2, base + 3)]
+    return {"v": np.array(v, np.float32), "n": np.array(n, np.float32),
+            "uv": np.array(uv, np.float32), "t0": np.array(t, np.int32)}
+
+
 def collect(t, parent, active, nodes, renderers, lod_skip):
     """Walk a transform tree: nodes with local TRS, enabled mesh renderers, and LOD1+ renderers to skip."""
     go = t.m_GameObject.read()
@@ -110,10 +145,10 @@ def collect(t, parent, active, nodes, renderers, lod_skip):
         if mr is not None and mf is not None:
             rd = mr.read()
             mesh = mf.read().m_Mesh
-            if rd.m_Enabled and mesh.m_PathID:
+            if rd.m_Enabled and mesh.m_PathID and rd.m_CastShadows != 3:  # 3 = shadows only, never drawn
                 try:
-                    renderers.append({"node": me, "self": ref_key(mr), "mesh": ref_key(mesh),
-                                      "mats": [ref_key(m) if m.m_PathID else None for m in rd.m_Materials]})
+                    renderers.append({"node": me, "self": ref_key(mr), "mesh": mesh_key(mesh),
+                                      "mats": [mat_key(m) for m in rd.m_Materials]})
                 except Exception as error:
                     print("skip renderer", go.m_Name, error, file=sys.stderr)
     for c in t.m_Children:
@@ -142,6 +177,16 @@ def build_index(source, key):
                     walk(t, -1, True)
     renderers = [r for r in renderers if r["self"] not in lod_skip]
 
+    def helper(r):  # fake shadow blobs and shadow-only casters are not real geometry
+        for k in r["mats"]:
+            try:
+                if k and re.search(r"BlobShadow|Shadowcaster", lookup(env, k).peek_name(), re.I):
+                    return True
+            except Exception:
+                pass
+        return False
+    renderers = [r for r in renderers if not helper(r)]
+
     world = []
     for n in nodes:
         m = trs(n["p"], n["r"], n["s"])
@@ -149,7 +194,9 @@ def build_index(source, key):
 
     bounds = {}
     for r in renderers:
-        if r["mesh"] not in bounds:
+        if r["mesh"] not in bounds and r["mesh"][0] == "builtin":
+            bounds[r["mesh"]] = (np.zeros(3), np.full(3, 0.5), BUILTIN_MESHES[r["mesh"][1]])
+        elif r["mesh"] not in bounds:
             mesh = env.find_file(r["mesh"][0]).objects[r["mesh"][1]].read()
             c, e = mesh.m_LocalAABB.m_Center, mesh.m_LocalAABB.m_Extent
             bounds[r["mesh"]] = (np.array([c.x, c.y, c.z]), np.array([e.x, e.y, e.z]), mesh.m_Name)
@@ -215,7 +262,7 @@ def prefab_tree(source, cache, store, path):
     nodes[0].update(p=[0, 0, 0], r=[0, 0, 0, 1])  # the plot spot supplies the placement
     renderers = [r for r in renderers if r["self"] not in lod_skip]
     for r in renderers:
-        r["mesh_name"] = lookup(env, r["mesh"]).peek_name()
+        r["mesh_name"] = BUILTIN_MESHES[r["mesh"][1]] if r["mesh"][0] == "builtin" else lookup(env, r["mesh"]).peek_name()
     tree = {"nodes": nodes, "renderers": renderers}
     with target.open("wb") as f:
         pickle.dump(tree, f)
@@ -307,7 +354,9 @@ class MapCache:
         """Return the absolute npz path without the extension, as scene.json "mesh" wants it."""
         stem = self.meshes / ref_name(ref, name)
         path = stem.with_suffix(".npz")
-        if not path.is_file():
+        if not path.is_file() and ref[0] == "builtin":
+            np.savez(path, **builtin_cube())
+        elif not path.is_file():
             from UnityPy.helpers.MeshHelper import MeshHandler
             m = lookup(self.env, ref).read()
             h = MeshHandler(m)
