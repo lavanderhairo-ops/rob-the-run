@@ -186,6 +186,8 @@ def rig(info, tag):
                 if w[vi, j] > 0: groups[bi[vi, j]].add([vi], float(w[vi, j]), 'ADD')
         mw = ob.matrix_world.copy(); ob.parent = ao; ob.matrix_world = mw
         md = ob.modifiers.new('Armature', 'ARMATURE'); md.object = ao
+        md.use_deform_preserve_volume = True  # no pinched joints
+        ob.data.shade_smooth()  # flat faces showed as triangles when a joint bends
     # rigid parts (hair, masks, gun): follow the nearest bone above them
     for ob, k in info.get('attach', []):
         p = nodes[k]['parent']
@@ -195,6 +197,14 @@ def rig(info, tag):
         ob.parent = ao; ob.parent_type = 'BONE'; ob.parent_bone = nodes[p]['name']
         bpy.context.view_layer.update()
         ob.matrix_world = mw
+    # the game turns the forearm twist bones with the hand; do the same here
+    for side in 'RL':
+        tw, hand = f'{side}_armTwist_jnt', f'{side}_arm_3_jnt'
+        if tw in ao.pose.bones and hand in ao.pose.bones:
+            c = ao.pose.bones[tw].constraints.new('COPY_ROTATION'); c.name = 'RR twist'
+            c.target, c.subtarget = ao, hand
+            c.use_x, c.use_y, c.use_z = True, False, False
+            c.owner_space = c.target_space = 'LOCAL'; c.mix_mode = 'ADD'; c.influence = 0.6
     return ao
 
 
