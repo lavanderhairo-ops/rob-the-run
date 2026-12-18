@@ -1,4 +1,4 @@
-bl_info = {"name": "Rob The Run", "author": "Ilm", "version": (0, 3, 0), "blender": (4, 2, 0),
+bl_info = {"name": "Rob The Run", "author": "Ilm", "version": (0, 3, 1), "blender": (4, 2, 0),
            "location": "3D View > Sidebar > Rob Run",
            "category": "Import-Export", "description": "Receives Rob Run models and characters from the Rob The Run app"}
 
@@ -15,7 +15,8 @@ _srv = None
 def _listen():
     global _srv
     try:
-        _srv = socket.socket(); _srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        # exclusive: on Windows SO_REUSEADDR let a stale listener keep the port and swallow imports
+        _srv = socket.socket(); _srv.setsockopt(socket.SOL_SOCKET, getattr(socket, 'SO_EXCLUSIVEADDRUSE', socket.SO_REUSEADDR), 1)
         _srv.bind(('127.0.0.1', PORT)); _srv.listen(4); STATE['listening'] = True
     except OSError as e:
         STATE['error'] = f'Port {PORT} busy: {e}'; return

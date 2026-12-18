@@ -1,5 +1,5 @@
 MCACHE = {}
-import bpy, json, os
+import bpy, json, os, traceback
 import numpy as np
 from mathutils import Matrix, Quaternion, Vector
 
@@ -226,6 +226,7 @@ def rig(info, tag):
         bpy.context.view_layer.update()
         ob.matrix_world = mw
     unify_skin([ob for ob, *_ in sk])
+    polish_skin([ob for ob, *_ in sk], [ob for ob, _ in info.get('attach', [])])
     # the game turns the forearm twist bones with the hand; do the same here
     for side in 'RL':
         tw, hand = f'{side}_armTwist_jnt', f'{side}_arm_3_jnt'
@@ -340,3 +341,69 @@ def unify_skin(meshes):
         mix = N.new('ShaderNodeMix'); mix.name = 'RR skin'; mix.data_type = 'RGBA'
         nt.links.new(both.outputs[0], mix.inputs['Factor']); nt.links.new(src, mix.inputs[6]); nt.links.new(mul.outputs[2], mix.inputs[7])
         nt.links.new(mix.outputs[2], bsdf.inputs['Base Color'])
+
+
+def _skin_guard(img, grow=4):
+    """Skin mask (MSA alpha) grown a few pixels, so baked normals soften right up to necklines and cuffs."""
+    name = img.name + ' skin guard'
+    if name in bpy.data.images: return bpy.data.images[name]
+    w, h = img.size
+    px = np.empty(w * h * 4, np.float32); img.pixels.foreach_get(px)
+    a = px.reshape(h, w, 4)[:, :, 3]
+    pad = np.pad(a, grow, mode='edge'); g = a.copy()
+    for dy in range(-grow, grow + 1):
+        for dx in range(-grow, grow + 1):
+            if dy * dy + dx * dx <= grow * grow:
+                np.maximum(g, pad[grow + dy:grow + dy + h, grow + dx:grow + dx + w], out=g)
+    out = bpy.data.images.new(name, w, h, alpha=False, is_data=True)
+    out.colorspace_settings.name = 'Non-Color'
+    o = np.ones((h, w, 4), np.float32); o[:, :, :3] = g[:, :, None]
+    out.pixels.foreach_set(o.ravel()); out.update(); out.pack()
+    return out
+
+
+def polish_skin(meshes, rigid=()):
+    """Seam repair (see BLENDER_CHARACTER_SEAM_REPAIR): baked normals drew dark lines at necklines and
+    cuffs, so soften them on skin; add skin subsurface, fabric sheen, and smooth coated helmets."""
+    def mathn(nt, op, a, b):
+        n = nt.nodes.new('ShaderNodeMath'); n.operation = op
+        for sock, v in zip(n.inputs, (a, b)):
+            if isinstance(v, bpy.types.NodeSocket): nt.links.new(v, sock)
+            else: sock.default_value = v
+        return n.outputs[0]
+    done = set()
+    for ob in meshes:
+        head = 'head' in ob.name.lower()
+        for m in ob.data.materials:
+            if not m or m in done or not m.use_nodes: continue
+            nt = m.node_tree; N = nt.nodes
+            mix = N.get('RR skin'); bsdf = next((n for n in N if n.type == 'BSDF_PRINCIPLED'), None)
+            if not mix or not bsdf or N.get('RR polish') or not mix.inputs['Factor'].links: continue
+            done.add(m)
+            skin = mix.inputs['Factor'].links[0].from_socket
+            N.new('NodeFrame').name = 'RR polish'  # marker: polish once
+            target = 0.46 if head else 0.09  # normal strength left on skin
+            nm = next((n for n in N if n.type == 'NORMAL_MAP'), None)
+            msa = next((n for n in N if n.type == 'TEX_IMAGE' and n.image and 'MSA' in n.image.name), None)
+            if nm:
+                guard = skin
+                if not head and msa:
+                    try:
+                        t = N.new('ShaderNodeTexImage'); t.image = _skin_guard(msa.image); t.label = 'Skin normal guard'
+                        if msa.inputs['Vector'].links: nt.links.new(msa.inputs['Vector'].links[0].from_socket, t.inputs['Vector'])
+                        guard = t.outputs['Color']
+                    except Exception: traceback.print_exc()
+                nt.links.new(mathn(nt, 'SUBTRACT', 1.0, mathn(nt, 'MULTIPLY', guard, 1.0 - target)), nm.inputs['Strength'])
+            nt.links.new(mathn(nt, 'MULTIPLY', skin, 0.19), bsdf.inputs['Subsurface Weight'])
+            bsdf.inputs['Subsurface Radius'].default_value = (1.0, 0.46, 0.27)
+            bsdf.inputs['Subsurface Scale'].default_value = 0.010
+            if not head:  # tracksuit / clothing sheen, off on skin
+                nt.links.new(mathn(nt, 'SUBTRACT', 0.16, mathn(nt, 'MULTIPLY', skin, 0.16)), bsdf.inputs['Sheen Weight'])
+                bsdf.inputs['Sheen Roughness'].default_value = 0.66
+                bsdf.inputs['Sheen Tint'].default_value = (0.65, 0.55, 0.53, 1.0)
+    for ob in rigid:  # helmets and masks: smooth with a light clear coat
+        if ob.type != 'MESH' or not any(k in ob.name.lower() for k in ('mask', 'helmet')): continue
+        ob.data.shade_smooth()
+        for m in ob.data.materials:
+            b = m and m.use_nodes and next((n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'), None)
+            if b: b.inputs['Coat Weight'].default_value = 0.17; b.inputs['Coat Roughness'].default_value = 0.30
