@@ -72,7 +72,11 @@ public partial class MainWindow
         return label.StartsWith("Skin ", StringComparison.Ordinal) ? label[5..] : label;
     }
 
-    string ThumbFolder => Path.Combine(library.CacheFolder, "vehicle-thumbs");
+    // Pictures live outside the app folder so a new app version (unzipped elsewhere) keeps them.
+    // The developer layout keeps them in its own cache. File names carry a version (.v1) for future look changes.
+    string ThumbFolder => library.CacheFolder.EndsWith("desktop-cache", StringComparison.OrdinalIgnoreCase)
+        ? Path.Combine(library.CacheFolder, "vehicle-thumbs")
+        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RobTheRun", "vehicle-thumbs");
 
     /// <summary>Card pictures: one render per skin, made once from the game files and kept on disk.</summary>
     async Task MakeThumbsAsync(Vehicle[] vehicles)
@@ -88,6 +92,7 @@ public partial class MainWindow
         int done() => all.Count(x => x.s.Thumb != null);
         while (!closed)
         {
+            if (!vehiclesVisible) { await Task.Delay(1000); continue; }  // only work while the tab is open
             ThumbProgress.Text = done() < all.Count ? $"making pictures {done()}/{all.Count}" : "";
             // the vehicle on screen first, then the first skin of every vehicle, then the rest
             var current = VehicleList.SelectedItem as Vehicle;

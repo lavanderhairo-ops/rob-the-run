@@ -550,7 +550,10 @@ public partial class MainWindow : Window
         var cancel = stripRequest.Replace();
         try
         {
-            var job = Job(false) with { Frame = null, Whole = true, Strip = 40 };
+            // wait until the user stops changing things; the strip shares the character backend
+            await Task.Delay(2500, cancel);
+            if (key != StripKey()) { stripKey = null; return; }
+            var job = Job(false) with { Frame = null, Whole = true, Strip = 16 };
             var result = await library.PrepareAsync("character", job, cancel);
             if (result.Strip == null || result.Indices == null || cancel.IsCancellationRequested) return;
             var paths = result.Strip; var idx = result.Indices;
@@ -572,6 +575,7 @@ public partial class MainWindow : Window
 
     async Task UpdateCharacterAsync(bool resetCamera = false)
     {
+        if (stripKey != null && stripKey != StripKey()) { stripRequest.Cancel(); stripKey = null; strip = null; }
         var cancel = characterRequest.Replace();
         var job = Job(false);
         currentCharacter = null;
