@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.IO;
 using System.Text.RegularExpressions;
 using System.Windows;
@@ -497,12 +497,21 @@ public partial class MainWindow : Window
         }
     }
 
-    void ShowSetup(object sender, RoutedEventArgs e) => MessageBox.Show(this,
-        "Open Blender and enable the Rob The Run add-on. In the 3D View, press N and open the Rob Run tab. " +
-        "It should say “Listening for the app.”\n\nIf you need to install it, use Blender’s Add-ons preferences and " +
-        "choose Install from Disk. Select robrun_porter_addon.zip from the porter folder.\n\n" +
-        "After sending a model, check Last import in that panel.",
-        "Connect to Blender", MessageBoxButton.OK, MessageBoxImage.Information);
+    void ShowSetup(object sender, RoutedEventArgs e)
+    {
+        var addon = new[] { Path.Combine(AppContext.BaseDirectory, "blender-addon", "robrun_porter_addon.zip"),
+                Path.Combine(AppContext.BaseDirectory, "robrun_porter_addon.zip") }
+            .FirstOrDefault(File.Exists);
+        var answer = MessageBox.Show(this,
+            "1. In Blender: Edit > Preferences > Add-ons > the arrow at the top right > Install from Disk.\n" +
+            "2. Choose robrun_porter_addon.zip and enable “Rob The Run”.\n" +
+            "3. In the 3D View press N and open the Rob Run tab. It should say “Listening for the app.”\n\n" +
+            "After sending a model, check Last import in that panel." +
+            (addon != null ? "\n\nOpen the folder with the add-on zip now?" : ""),
+            "Connect to Blender", addon != null ? MessageBoxButton.YesNo : MessageBoxButton.OK, MessageBoxImage.Information);
+        if (answer == MessageBoxResult.Yes && addon != null)
+            Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{addon}\"") { UseShellExecute = true });
+    }
 
     void FrameAsset(object sender, RoutedEventArgs e) => AssetView.Frame();
     void FrameCharacter(object sender, RoutedEventArgs e) => CharacterView.Frame();

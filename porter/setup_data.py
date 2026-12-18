@@ -12,6 +12,7 @@ Progress lines on stdout: "PROGRESS <done> <total> <text>".
 """
 import json
 import os
+import re
 import runpy
 import sys
 import time
@@ -97,11 +98,41 @@ def scan(bundles, data):
         return sorted(seen)
 
     deps = {b: closure(b) for b in bun_ext}
+    name_hashed(items, deps)
     write_json(data / "index.json", {"items": items, "deps": deps})
     write_json(data / "cabmap.json", cab2bun)
     playable = sorted({c for b in deps.get(PLAYER_BUNDLE, []) for c in clip_names.get(b, [])})
     write_json(data / "clips.json", playable)
     print(f"index: {len(items)} items, {len(playable)} clips, {time.time() - t0:.0f}s", file=sys.stderr, flush=True)
+
+
+HASHED = re.compile(r"[0-9a-f]{32}\.bundle")
+CONTENT_CATS = {"equipment": "equipement", "weapons": "weapon", "vehicles": "vehicle", "npcs": "npc", "vfx": "equipement"}
+
+
+def name_hashed(items, deps):
+    """Newer game builds name many bundles by hash. Give their models the category and folder of the
+    named bundle that uses them (e.g. location-settlement), else of their asset path."""
+    users = {}
+    for bundle, needed in deps.items():
+        if not HASHED.fullmatch(bundle):
+            for dep in needed:
+                if HASHED.fullmatch(dep):
+                    users.setdefault(dep, []).append(bundle)
+    for item in items:
+        if not HASHED.fullmatch(item["bundle"]):
+            continue
+        owners = sorted((b for b in users.get(item["bundle"], []) if not b.startswith("shared")),
+                        key=lambda b: (len(deps.get(b, [])), b))
+        if item["path"].startswith("Assets/Content/"):
+            part = item["path"].split("/")[2]
+            item["cat"] = CONTENT_CATS.get(part.lower(), part.lower())
+            item["folder"] = "/".join(item["path"].split("/")[-3:-1])
+        elif owners:
+            owner = owners[0].split("_")[0]
+            item["cat"], item["folder"] = owner.split("-")[0], owner
+        else:
+            item["cat"], item["folder"] = "shared", "loose meshes"
 
 
 def run_script(name, *args):
