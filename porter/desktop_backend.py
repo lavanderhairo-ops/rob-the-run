@@ -1,0 +1,327 @@
+"""Prepare native previews using the same scene packages the Blender add-on reads."""
+import hashlib
+from contextlib import redirect_stdout
+import json
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import paths
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def trs(position, rotation, scale):
+    x, y, z, w = rotation
+    matrix = np.eye(4)
+    matrix[:3, :3] = np.array([
+        [1 - 2*(y*y + z*z), 2*(x*y - z*w), 2*(x*z + y*w)],
+        [2*(x*y + z*w), 1 - 2*(x*x + z*z), 2*(y*z - x*w)],
+        [2*(x*z - y*w), 2*(y*z + x*w), 1 - 2*(x*x + y*y)],
+    ]) * scale
+    matrix[:3, 3] = position
+    return matrix
+
+
+def pose_world(scene, world, local, meshes):
+    """Recover the rest transforms from the bind poses actually used by each mesh."""
+    nodes = scene["nodes"]
+    by_id = {node["id"]: i for i, node in enumerate(nodes)}
+    rest = {}
+    for i, mesh in meshes.items():
+        if "bp" not in mesh or not nodes[i].get("bones"):
+            continue
+        bones = nodes[i]["bones"]
+        for bone in np.unique(mesh["bi"][mesh["bw"] > 0]):
+            if not 0 <= bone < min(len(bones), len(mesh["bp"])):
+                continue
+            k = by_id.get(bones[bone])
+            if k is not None and k not in rest and not nodes[k].get("bone"):
+                rest[k] = world[i] @ np.linalg.inv(mesh["bp"][bone])
+    tracks = (scene.get("anim") or {}).get("tracks", {})
+    bind, pose = [], []
+    for i, node in enumerate(nodes):
+        parent = node["parent"]
+        parent_bind = bind[parent] if parent >= 0 else np.eye(4)
+        basis = np.linalg.solve(parent_bind, rest[i]) if i in rest else local[i]
+        bind.append(rest.get(i, parent_bind @ basis))
+        if frames := tracks.get(str(i)):
+            position, rotation, scale = frames[0]
+            rest_scale = np.linalg.norm(basis[:3, :3], axis=0)
+            if np.linalg.det(basis[:3, :3]) < 0:
+                rest_scale[0] *= -1
+            if rotation is not None:
+                basis = trs(basis[:3, 3] if position is None else position, rotation,
+                            rest_scale if scale is None else scale)
+            else:
+                basis = basis.copy()
+                if position is not None:
+                    basis[:3, 3] = position
+                if scale is not None:
+                    basis[:3, :3] *= np.divide(scale, rest_scale, out=np.ones(3), where=rest_scale != 0)
+        pose.append(pose[parent] @ basis if parent >= 0 else basis)
+    return pose, by_id
+
+
+def skin(vertices, normals, mesh, bones, by_id, pose, fallback):
+    matrices = np.stack([
+        pose[by_id[pid]] @ bind if pid in by_id else fallback
+        for pid, bind in zip(bones, mesh["bp"])
+    ])
+    indices = mesh["bi"]
+    valid = (indices >= 0) & (indices < len(matrices))
+    weights = np.where(valid, mesh["bw"], 0)
+    blend = np.einsum("nk,nkij->nij", weights, matrices[indices.clip(0, len(matrices)-1)])
+    total = weights.sum(axis=1)
+    blend[total <= 0] = fallback
+    blend /= np.where(total > 0, total, 1)[:, None, None]
+    return (np.einsum("nij,nj->ni", blend[:, :3, :3], vertices) + blend[:, :3, 3],
+            np.einsum("nij,nj->ni", blend[:, :3, :3], normals))
+
+
+def surface(directory, mat):
+    color = mat.get("col", {})
+    textures = mat.get("tex", {})
+    texture = next((textures[k] for k in ("_BaseMap", "_MainTex", "_BaseColorMap")
+                    if textures.get(k)), "")
+    path = directory / texture
+    tint = color.get("_BaseColor") or color.get("_Color") or [0.55, 0.62, 0.68, 1]
+    return (str(path) if path.is_file() else "").encode("utf-8"), np.clip(tint[:3], 0, 1)
+
+
+def make_preview(directory, target, daylight_skin=False):
+    scene = read_json(directory / "scene.json")
+    nodes = scene["nodes"]
+    local, world, meshes = [], [], {}
+    for i, node in enumerate(nodes):
+        matrix = trs(node["p"], node["r"], node["s"])
+        parent = node["parent"]
+        local.append(matrix)
+        world.append(world[parent] @ matrix if parent >= 0 else matrix)
+        materials = [m or "" for m in node.get("mats", [])]
+        if ("mesh" in node and not re.search(r"_lod[1-9]\d*$", node["name"], re.I)
+                and not (materials and all("FPV" in m or "Stencil" in m for m in materials))):
+            with np.load(directory / (node["mesh"] + ".npz"), allow_pickle=False) as archive:
+                meshes[i] = {key: archive[key] for key in archive.files}
+    character = scene.get("character")
+    pose, by_id = pose_world(scene, world, local, meshes) if character else (world, {})
+    # Publish only a complete file, even if a preview request is interrupted.
+    tmp = target.with_suffix(f".{os.getpid()}.writing")
+    count = 0
+    with tmp.open("wb") as stream:
+        stream.write((b"RRP2" if daylight_skin else b"RRP1") + struct.pack("<I", 0))
+        for i, mesh in meshes.items():
+            node = nodes[i]
+            vertices = mesh["v"]
+            normals = mesh.get("n", np.zeros_like(vertices))
+            bones = node.get("bones")
+            if character and node.get("skinned") and bones and "bp" in mesh:
+                vertices, normals = skin(vertices, normals, mesh, bones, by_id, pose, world[i])
+            else:
+                matrix = pose[i] if character and node.get("attach") else world[i]
+                vertices = vertices @ matrix[:3, :3].T + matrix[:3, 3]
+                normals = normals @ np.linalg.pinv(matrix[:3, :3])
+            if not len(vertices) or not np.isfinite(vertices).all():
+                continue
+            normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-10)
+            uv = mesh.get("uv", np.zeros((len(vertices), 2)))
+            uv = np.nan_to_num(uv, nan=0.0, posinf=0.0, neginf=0.0) * [1, -1] + [0, 1]
+            # Mirror Unity's left-handed X axis for WPF and maintain triangle winding.
+            packed = np.c_[vertices * [-1, 1, 1], normals * [-1, 1, 1], uv].astype("<f4")
+            materials = node.get("mats", [])
+            groups = []
+            for key in sorted((k for k in mesh if re.fullmatch(r"t\d+", k)), key=lambda k: int(k[1:])):
+                index = int(key[1:])
+                name = (materials[min(index, len(materials)-1)] or "") if materials else ""
+                if "FPV" in name or "Stencil" in name:
+                    continue
+                faces = mesh[key]
+                keep = ((faces >= 0) & (faces < len(vertices))).all(axis=1)
+                faces = faces[keep]
+                if len(faces):
+                    groups.append((name, faces))
+            if not groups:
+                continue
+            stream.write(struct.pack("<II", len(vertices), len(groups)))
+            stream.write(packed.tobytes())
+            for name, faces in groups:
+                texture, tint = surface(directory, scene["mats"].get(name, {}))
+                stream.write(struct.pack("<II3f", faces.size, len(texture), *tint))
+                if daylight_skin:
+                    stream.write(struct.pack("<f", .33 if "glass" in name.lower() else 1))
+                stream.write(texture)
+                stream.write(faces.astype("<i4").tobytes())
+            count += 1
+        stream.seek(4)
+        stream.write(struct.pack("<I", count))
+    tmp.replace(target)
+    return count
+
+
+def run_worker(script, args, source, cache):
+    env = dict(os.environ, ROBRUN_SOURCE=str(source))
+    if paths.cabmap_path().is_file():
+        env["ROBRUN_CABMAP"] = str(paths.cabmap_path())
+    worker = subprocess.run([sys.executable, "-IB", str(script), *map(str, args)],
+                            cwd=cache, env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", timeout=1750)
+    if worker.returncode:
+        lines = worker.stdout.strip().splitlines()
+        raise RuntimeError(lines[-1] if lines else f"Exporter exited with code {worker.returncode}.")
+
+
+def dump_here(source, cache, args):
+    """Run dump.py in this process: one Python start per preview instead of two."""
+    import runpy
+    saved = sys.argv, os.getcwd(), os.environ.get("ROBRUN_CABMAP")
+    if paths.cabmap_path().is_file():
+        os.environ["ROBRUN_CABMAP"] = str(paths.cabmap_path())
+    sys.argv = [str(source / "dump.py"), *map(str, args)]
+    os.chdir(cache)
+    try:
+        with redirect_stdout(sys.stderr):
+            runpy.run_path(str(source / "dump.py"), run_name="__main__")
+    finally:
+        sys.argv = saved[0]
+        os.chdir(saved[1])
+        if saved[2] is None:
+            os.environ.pop("ROBRUN_CABMAP", None)
+
+
+def prepare(source, cache, action, payload, build_preview=None):
+    root = Path(__file__).resolve().parent
+    cache.mkdir(parents=True, exist_ok=True)
+    out = cache / "out"
+    out.mkdir(exist_ok=True)
+    if action == "asset":
+        index = read_json(paths.DATA / "index.json")
+        item = index["items"][payload]
+        key = re.sub(r"[^A-Za-z0-9_.-]+", "_", item["path"])[-120:]
+        # Older dumps are valuable. Reuse them only if this filename identifies one item.
+        unique = sum(re.sub(r"[^A-Za-z0-9_.-]+", "_", entry["path"])[-120:] == key
+                     for entry in index["items"]) == 1
+        legacy = source / "out" / key
+        if unique and (legacy / "scene.json").is_file():
+            folder = legacy
+        else:
+            fingerprint = hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()[:16]
+            key = f"{key[:80]}_{fingerprint}"
+            folder = out / key
+            if not ((folder / ".complete").is_file() and (folder / "scene.json").is_file()):
+                deps = index["deps"].get(item["bundle"], [item["bundle"]])
+                bundles = [paths.BUNDLES / name
+                           for name in [item["bundle"], *(d for d in deps if d != item["bundle"])]]
+                dump_here(source, cache, [key, item["path"], "", *bundles])
+                (folder / ".complete").touch()
+        want_preview = True
+    elif action == "map":
+        sys.path.insert(0, str(root))
+        import map_tool
+        if "overview" in payload:
+            return map_tool.overview(source, cache, payload["overview"])
+        if payload.get("list"):
+            return map_tool.map_list(source, cache)
+        job = {k: payload[k] for k in ("map", "rect", "ground", "props", "clutter")}
+        if payload.get("plots"):
+            job["plots"] = {str(k): v for k, v in sorted(payload["plots"].items()) if v.get("house") or v.get("fence")}
+        job["rect"] = [round(float(v), 1) for v in job["rect"]]
+        fingerprint = hashlib.sha256(json.dumps(job, sort_keys=True).encode()).hexdigest()[:16]
+        folder = out / f"map_{job['map']}_{fingerprint}"
+        if not ((folder / ".complete").is_file() and (folder / "scene.json").is_file()):
+            with redirect_stdout(sys.stderr):
+                map_tool.export(source, cache, job, folder)
+            (folder / ".complete").touch()
+        want_preview = True
+    else:
+        job = payload
+        fingerprint = hashlib.sha256(json.dumps(job, sort_keys=True).encode()).hexdigest()[:16]
+        want_preview = action != "character-export"
+        fast_preview = action in ("character-preview", "character-preview-legacy")
+        prefix = {"character-preview": "character_preview_v3_", "character-preview-legacy": "character_preview_v2_",
+                  "character-export": "character_v2_"}
+        folder = out / (prefix.get(action, "character_v1_") + fingerprint)
+        if not ((folder / ".complete").is_file() and (folder / "scene.json").is_file()):
+            spec = out / (folder.name + ".job.json")
+            work = dict(job, out=str(folder))
+            if fast_preview:
+                work["preview_textures"] = str(cache / "character-textures-v2")
+            if fast_preview and build_preview is not None:
+                build_preview(work)
+            else:
+                spec.write_text(json.dumps(work), encoding="utf-8")
+                run_worker(root / "charbuild.py", [spec], source, cache)
+            (folder / ".complete").touch()
+
+    scene_file = folder / "scene.json"
+    if not scene_file.is_file():
+        raise RuntimeError("The export did not produce a scene. Check the copied Rob Run bundles.")
+    if not want_preview:
+        return {"folder": str(folder)}
+    preview = cache / (folder.name + ".rrp")
+    if not preview.is_file() or preview.stat().st_mtime < scene_file.stat().st_mtime:
+        count = make_preview(folder, preview, daylight_skin=(action == "character-preview"))
+    else:
+        with preview.open("rb") as stream:
+            count = struct.unpack("<4sI", stream.read(8))[1]
+    return {"folder": str(folder), "preview": str(preview), "meshes": count}
+
+
+def serve_character(source, cache, action):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from charbuild import PLAYER_BUNDLE, CharacterAssets, build_character
+
+    assets = CharacterAssets(source)
+    first_request = True
+
+    def build(job):
+        with redirect_stdout(sys.stderr):
+            build_character(job, assets)
+
+    for line in sys.stdin:
+        try:
+            result = prepare(source, cache, action, json.loads(line), build)
+        except Exception as error:
+            result = {"error": str(error)}
+        print(json.dumps(result, ensure_ascii=True), flush=True)
+        if first_request and not assets.bundles and "error" not in result:
+            # A disk-cached opening preview is already visible while the next edit warms up.
+            try:
+                assets.load({PLAYER_BUNDLE} if assets.cab_map else set(assets.deps[PLAYER_BUNDLE]))
+            except Exception as error:
+                print(str(error), file=sys.stderr, flush=True)
+        first_request = False
+
+
+if __name__ == "__main__":
+    try:
+        source, cache = map(lambda value: Path(value).resolve(), sys.argv[1:3])
+        if sys.argv[3] == "serve-asset":
+            import UnityPy  # noqa: F401  (warm import before the first request)
+            for line in sys.stdin:
+                if not line.strip():
+                    continue
+                try:
+                    request = json.loads(line)
+                    result = prepare(source, cache, "map" if isinstance(request, dict) else "asset", request)
+                except BaseException as error:
+                    result = {"error": str(error) or type(error).__name__}
+                print(json.dumps(result, ensure_ascii=True), flush=True)
+            sys.exit(0)
+        if sys.argv[3] in ("serve-character", "serve-character-fit"):
+            action = "character-preview" if sys.argv[3] == "serve-character-fit" else "character-preview-legacy"
+            serve_character(source, cache, action)
+            sys.exit(0)
+        request = json.load(sys.stdin)
+        result = prepare(source, cache, sys.argv[3], request)
+        print(json.dumps(result, ensure_ascii=True))
+    except Exception as error:
+        print(json.dumps({"error": str(error)}, ensure_ascii=True))
+        sys.exit(1)

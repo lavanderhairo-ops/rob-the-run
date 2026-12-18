@@ -1,0 +1,591 @@
+"""Rob Run maps: index a map scene, draw a top-down overview, and export a chosen area.
+
+usage (one-shot, JSON on stdin, JSON on stdout; called by desktop_backend.py):
+  map-list   -> maps with their overview picture and bounds
+  map-area   {map, rect:[x0,z0,x1,z1], ground, props, clutter} -> counts for the box
+  map-export {same} -> scene package folder (+ preview) for the area
+"""
+import hashlib
+import json
+import os
+import pickle
+import re
+import sys
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import paths
+
+INDEX_VERSION = 3
+CLUTTER_SIZE = 1.2  # metres: anything whose largest side is under this is "small clutter"
+
+MAPS = {
+    "hub": {"label": "Lenny's Motel", "bundles": ["location-hub_standalone_scenes_all.bundle"]},
+    "settlement": {"label": "Settlement",
+                   "bundles": ["location-settlement-standalone_scenes_settlementadditive_standalone.bundle",
+                               "location-settlement-standalone_scenes_settlement_standalone.bundle"]},
+    "settlement2": {"label": "Settlement 2", "bundles": ["location-settlement2-standalone_scenes_all.bundle"]},
+    "prison": {"label": "Prison", "bundles": ["location-prison-standalone_scenes_all.bundle"]},
+    "sectorcenter": {"label": "Sector Center", "bundles": ["location-sectorcenter-standalone_scenes_all.bundle"]},
+    "global": {"label": "Global map", "bundles": ["space-global_scenes_all.bundle"]},
+    "mainmenu": {"label": "Main menu", "bundles": ["space-mainmenu_scenes_all.bundle"]},
+    "realm": {"label": "Realm", "bundles": ["space-realm_scenes_all.bundle"]},
+}
+
+
+def trs(p, r, s):
+    x, y, z, w = r
+    m = np.eye(4)
+    m[:3, :3] = np.array([
+        [1 - 2*(y*y + z*z), 2*(x*y - z*w), 2*(x*z + y*w)],
+        [2*(x*y + z*w), 1 - 2*(x*x + z*z), 2*(y*z - x*w)],
+        [2*(x*z - y*w), 2*(y*z + x*w), 1 - 2*(x*x + y*y)],
+    ]) * s
+    m[:3, 3] = p
+    return m
+
+
+def environment(source):
+    from charbuild import PreviewEnvironment
+    bundles = paths.BUNDLES
+    cab_map = json.loads(paths.cabmap_path().read_text(encoding="utf-8"))
+    return PreviewEnvironment(bundles, cab_map), bundles
+
+
+def comp(go, name):
+    for c in go.m_Component:
+        try:
+            if c.component.type.name == name:
+                return c.component
+        except Exception:
+            pass
+    return None
+
+
+def ref_key(ptr):
+    obj = ptr.deref()
+    return obj.assets_file.name, obj.path_id
+
+
+def collect(t, parent, active, nodes, renderers, lod_skip):
+    """Walk a transform tree: nodes with local TRS, enabled mesh renderers, and LOD1+ renderers to skip."""
+    go = t.m_GameObject.read()
+    me = len(nodes)
+    act = active and go.m_IsActive
+    p, r, s = t.m_LocalPosition, t.m_LocalRotation, t.m_LocalScale
+    nodes.append({"name": go.m_Name, "parent": parent,
+                  "p": [p.x, p.y, p.z], "r": [r.x, r.y, r.z, r.w], "s": [s.x, s.y, s.z]})
+    if act:
+        lod = comp(go, "LODGroup")
+        if lod is not None:
+            for level in lod.read().m_LODs[1:]:
+                for entry in level.renderers:
+                    try:
+                        lod_skip.add(ref_key(entry.renderer))
+                    except Exception:
+                        pass
+        mr, mf = comp(go, "MeshRenderer"), comp(go, "MeshFilter")
+        if mr is not None and mf is not None:
+            rd = mr.read()
+            mesh = mf.read().m_Mesh
+            if rd.m_Enabled and mesh.m_PathID:
+                try:
+                    renderers.append({"node": me, "self": ref_key(mr), "mesh": ref_key(mesh),
+                                      "mats": [ref_key(m) if m.m_PathID else None for m in rd.m_Materials]})
+                except Exception as error:
+                    print("skip renderer", go.m_Name, error, file=sys.stderr)
+    for c in t.m_Children:
+        try:
+            collect(c.read(), me, act, nodes, renderers, lod_skip)
+        except Exception as error:
+            print("missing child", error, file=sys.stderr)
+
+
+def build_index(source, key):
+    env, bundles = environment(source)
+    scene_files = []
+    for name in MAPS[key]["bundles"]:
+        bundle = env.load_file(str(bundles / name))
+        scene_files += [f for f in bundle.files.values() if hasattr(f, "objects")]
+    nodes, renderers, lod_skip = [], [], set()
+
+    def walk(t, parent, active):
+        collect(t, parent, active, nodes, renderers, lod_skip)
+
+    for f in scene_files:
+        for obj in list(f.objects.values()):
+            if obj.type.name in ("Transform", "RectTransform"):
+                t = obj.read()
+                if not (t.m_Father and t.m_Father.m_PathID):
+                    walk(t, -1, True)
+    renderers = [r for r in renderers if r["self"] not in lod_skip]
+
+    world = []
+    for n in nodes:
+        m = trs(n["p"], n["r"], n["s"])
+        world.append(world[n["parent"]] @ m if n["parent"] >= 0 else m)
+
+    bounds = {}
+    for r in renderers:
+        if r["mesh"] not in bounds:
+            mesh = env.find_file(r["mesh"][0]).objects[r["mesh"][1]].read()
+            c, e = mesh.m_LocalAABB.m_Center, mesh.m_LocalAABB.m_Extent
+            bounds[r["mesh"]] = (np.array([c.x, c.y, c.z]), np.array([e.x, e.y, e.z]), mesh.m_Name)
+    lo, hi, kind = [], [], []
+    for r in renderers:
+        c, e, mesh_name = bounds[r["mesh"]]
+        m = world[r["node"]]
+        wc = m[:3, :3] @ c + m[:3, 3]
+        we = np.abs(m[:3, :3]) @ e
+        lo.append(wc - we)
+        hi.append(wc + we)
+        r["mesh_name"] = mesh_name
+        name = nodes[r["node"]]["name"]
+        if mesh_name.startswith("chunk(") or "terrain" in name.lower():
+            kind.append(0)  # ground
+        elif (2 * we).max() < CLUTTER_SIZE:
+            kind.append(2)  # small clutter
+        else:
+            kind.append(1)  # buildings and props
+    # Some ground cells carry a low-quality copy beside the full one; keep the best per cell.
+    best = {}
+    for r in renderers:
+        if m := re.fullmatch(r"(chunk\(\d+,\d+\))_quality_(\d+)", r["mesh_name"]):
+            best[m.group(1)] = max(best.get(m.group(1), 0), int(m.group(2)))
+    keep = [not ((m := re.fullmatch(r"(chunk\(\d+,\d+\))_quality_(\d+)", r["mesh_name"]))
+                 and int(m.group(2)) < best[m.group(1)]) for r in renderers]
+    renderers = [r for r, k in zip(renderers, keep) if k]
+    lo, hi, kind = ([v for v, k in zip(values, keep) if k] for values in (lo, hi, kind))
+    index = {"version": INDEX_VERSION, "nodes": nodes, "renderers": renderers,
+             "lo": np.array(lo), "hi": np.array(hi), "kind": np.array(kind, np.int8)}
+    ground = index["kind"] == 0
+    if ground.any():
+        index["frame"] = [float(index["lo"][ground, 0].min()), float(index["lo"][ground, 2].min()),
+                          float(index["hi"][ground, 0].max()), float(index["hi"][ground, 2].max())]
+    else:
+        c = (index["lo"] + index["hi"]) / 2
+        index["frame"] = [*np.percentile(c[:, [0, 2]], 1, axis=0).tolist(), *np.percentile(c[:, [0, 2]], 99, axis=0).tolist()]
+    return index, env, world
+
+
+HOUSES = {"00": "Trailer", "01": "Small house", "02": "Mansion"}
+FENCES = {"1": "Metal and brick fence", "2": "Concrete fence", "3": "Hedge and plaster fence"}
+PLOT_PREFAB = "Assets/Content/Generated/Plots/{0}/{0}_Runtime.prefab"
+
+
+def prefab_tree(source, cache, store, path):
+    """Nodes and renderers of one prefab (root at index 0), cached on disk per prefab."""
+    target = cache_dir(cache, "_prefabs") / (safe(path.rsplit("/", 1)[-1]) + f"_v{INDEX_VERSION}.pickle")
+    if target.is_file():
+        with target.open("rb") as f:
+            return pickle.load(f)
+    index = json.loads((paths.DATA / "index.json").read_text(encoding="utf-8"))
+    item = next(i for i in index["items"] if i["path"] == path)
+    env = store.env
+    bundle = env.load_file(str(paths.BUNDLES / item["bundle"])) if not any(
+        Path(k).name == item["bundle"] for k in env.files) else next(v for k, v in env.files.items() if Path(k).name == item["bundle"])
+    hits = [v for f in list(bundle.files.values()) if (c := getattr(f, "container", None))
+            for k, v in c.items() if k == path]
+    root = next(h for h in hits if h.type.name == "GameObject").read()
+    t = (comp(root, "Transform") or comp(root, "RectTransform")).read()
+    nodes, renderers, lod_skip = [], [], set()
+    collect(t, -1, True, nodes, renderers, lod_skip)
+    nodes[0].update(p=[0, 0, 0], r=[0, 0, 0, 1])  # the plot spot supplies the placement
+    renderers = [r for r in renderers if r["self"] not in lod_skip]
+    for r in renderers:
+        r["mesh_name"] = lookup(env, r["mesh"]).peek_name()
+    tree = {"nodes": nodes, "renderers": renderers}
+    with target.open("wb") as f:
+        pickle.dump(tree, f)
+    return tree
+
+
+def plot_spots(index):
+    world = world_matrices(index["nodes"])
+    return [{"id": i, "name": n["name"], "x": float(world[i][0, 3]), "z": float(world[i][2, 3])}
+            for i, n in enumerate(index["nodes"]) if re.fullmatch(r"PlotSpot_\d+", n["name"])]
+
+
+def cache_dir(cache, key):
+    d = cache / "maps" / key
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def load_index(source, cache, key):
+    path = cache_dir(cache, key) / "index.pickle"
+    if path.is_file():
+        with path.open("rb") as f:
+            index = pickle.load(f)
+        if index.get("version") == INDEX_VERSION:
+            return index, None
+    index, env, _ = build_index(source, key)
+    tmp = path.with_suffix(".writing")
+    with tmp.open("wb") as f:
+        pickle.dump(index, f)
+    tmp.replace(path)
+    return index, env
+
+
+def open_map(source, key):
+    env, bundles = environment(source)
+    for name in MAPS[key]["bundles"]:
+        env.load_file(str(bundles / name))
+    return env
+
+
+def lookup(env, ref):
+    return env.find_file(ref[0]).objects[ref[1]]
+
+
+def safe(name):
+    return re.sub(r"[^A-Za-z0-9_-]+", "_", name)[:60]
+
+
+def ref_name(ref, name):
+    return f"{safe(name)}_{hashlib.sha1(f'{ref[0]}:{ref[1]}'.encode()).hexdigest()[:8]}"
+
+
+class MapCache:
+    """Meshes and textures are written once per map and shared by every export of it."""
+
+    def __init__(self, source, cache, key):
+        self.key = key
+        self.root = cache_dir(cache, key)
+        self.meshes = self.root / "meshes"
+        self.textures = self.root / "textures"
+        self.meshes.mkdir(exist_ok=True)
+        self.textures.mkdir(exist_ok=True)
+        self.source = source
+        self._env = None
+        self.mats = {}
+        self.colors = {}
+
+    @property
+    def env(self):
+        if self._env is None:
+            self._env = open_map(self.source, self.key)
+        return self._env
+
+    def mesh(self, ref, name):
+        """Return the absolute npz path without the extension, as scene.json "mesh" wants it."""
+        stem = self.meshes / ref_name(ref, name)
+        path = stem.with_suffix(".npz")
+        if not path.is_file():
+            from UnityPy.helpers.MeshHelper import MeshHandler
+            m = lookup(self.env, ref).read()
+            h = MeshHandler(m)
+            h.process()
+            nv = h.m_VertexCount
+            arr = {"v": np.array(h.m_Vertices, np.float32).reshape(nv, -1)[:, :3]}
+            if h.m_Normals is not None and len(h.m_Normals):
+                arr["n"] = np.array(h.m_Normals, np.float32).reshape(nv, -1)[:, :3]
+            if h.m_UV0 is not None and len(h.m_UV0):
+                arr["uv"] = np.array(h.m_UV0, np.float32).reshape(nv, -1)[:, :2]
+            for i, t in enumerate(h.get_triangles()):
+                arr[f"t{i}"] = np.array(t, np.int32).reshape(-1, 3)
+            tmp = stem.with_name(stem.name + f".{os.getpid()}.npz")
+            np.savez(tmp, **arr)
+            tmp.replace(path)
+        return str(stem)
+
+    def texture(self, ptr):
+        if not ptr or not ptr.m_PathID:
+            return None
+        try:
+            obj = ptr.deref()
+            ref = (obj.assets_file.name, obj.path_id)
+            path = self.textures / (ref_name(ref, obj.peek_name()) + ".png")
+            if not path.is_file():
+                image = obj.read().image
+                tmp = path.with_name(path.stem + f".{os.getpid()}.png")
+                image.save(tmp, compress_level=1)
+                tmp.replace(path)
+            return str(path)
+        except Exception as error:
+            print("texture", error, file=sys.stderr)
+            return None
+
+    def material(self, ref):
+        """(name, dict) with absolute texture paths; names are made unique per material."""
+        if ref is None:
+            return "", None
+        if ref not in self.mats:
+            m = lookup(self.env, ref).read()
+            name = ref_name(ref, m.m_Name)
+            d = {"name": m.m_Name, "tex": {}, "col": {}}
+            for k, v in m.m_SavedProperties.m_TexEnvs:
+                if k in ("_BaseMap", "_MainTex", "_BaseColorMap", "_BumpMap", "_NormalMap", "_MaskMap"):
+                    if (f := self.texture(v.m_Texture)):
+                        d["tex"][k] = f
+            for k, v in m.m_SavedProperties.m_Colors:
+                d["col"][k] = [v.r, v.g, v.b, v.a]
+            self.mats[ref] = (name, d)
+        return self.mats[ref]
+
+    def color(self, ref):
+        """Average surface colour of a material, for the overview picture."""
+        if ref not in self.colors:
+            rgb = np.array([0.55, 0.55, 0.52])
+            if ref is not None:
+                try:
+                    _, d = self.material(ref)
+                    tint = d["col"].get("_BaseColor") or d["col"].get("_Color") or [1, 1, 1, 1]
+                    base = next((d["tex"][k] for k in ("_BaseMap", "_MainTex", "_BaseColorMap") if k in d["tex"]), None)
+                    if base:
+                        from PIL import Image
+                        with Image.open(base) as im:
+                            rgb = np.asarray(im.convert("RGB").resize((1, 1), Image.BOX), float)[0, 0] / 255
+                    rgb = np.clip(rgb * np.array(tint[:3]), 0, 1)
+                except Exception as error:
+                    print("colour", error, file=sys.stderr)
+            self.colors[ref] = rgb
+        return self.colors[ref]
+
+
+def world_matrices(nodes):
+    world = []
+    for n in nodes:
+        m = trs(n["p"], n["r"], n["s"])
+        world.append(world[n["parent"]] @ m if n["parent"] >= 0 else m)
+    return world
+
+
+def render_overview(index, store, path, size=2048):
+    x0, z0, x1, z1 = index["frame"]
+    scale = size / max(x1 - x0, z1 - z0)
+    height = np.full(size * size, -np.inf)
+    color = np.zeros((size * size, 3))
+    world = world_matrices(index["nodes"])
+    sun = np.array([0.35, 0.85, 0.4]) / np.linalg.norm([0.35, 0.85, 0.4])
+    rng = np.random.default_rng(1)
+    lo, hi = index["lo"], index["hi"]
+    for i, r in enumerate(index["renderers"]):
+        if hi[i, 0] < x0 or lo[i, 0] > x1 or hi[i, 2] < z0 or lo[i, 2] > z1:
+            continue
+        stem = store.mesh(r["mesh"], r["mesh_name"])
+        with np.load(stem + ".npz") as a:
+            v = a["v"].astype(np.float64)
+            subs = [a[k] for k in sorted((k for k in a.files if re.fullmatch(r"t\d+", k)), key=lambda k: int(k[1:]))]
+        m = world[r["node"]]
+        v = v @ m[:3, :3].T + m[:3, 3]
+        for si, t in enumerate(subs):
+            t = t[((t >= 0) & (t < len(v))).all(axis=1)]
+            if not len(t):
+                continue
+            mats = r["mats"]
+            rgb = store.color(mats[min(si, len(mats) - 1)] if mats else None)
+            a, b, c = v[t[:, 0]], v[t[:, 1]], v[t[:, 2]]
+            normal = np.cross(b - a, c - a)
+            length = np.linalg.norm(normal, axis=1)
+            ok = length > 1e-9
+            a, b, c, normal, length = a[ok], b[ok], c[ok], normal[ok], length[ok]
+            normal /= length[:, None]
+            normal *= np.where(normal[:, 1:2] < 0, -1, 1)
+            shade = 0.45 + 0.55 * np.clip(normal @ sun, 0, 1)
+            # Projected area in pixels decides how many points sample each triangle.
+            area = np.abs((b[:, 0] - a[:, 0]) * (c[:, 2] - a[:, 2]) - (c[:, 0] - a[:, 0]) * (b[:, 2] - a[:, 2])) / 2 * scale * scale
+            count = np.minimum(np.ceil(area * 2.5).astype(np.int64) + 1, 200000)
+            for start in range(0, len(count), 200000):
+                sl = slice(start, start + 200000)
+                n = count[sl]
+                tri = np.repeat(np.arange(len(n)), n)
+                u, w = rng.random(len(tri)), rng.random(len(tri))
+                flip = u + w > 1
+                u[flip], w[flip] = 1 - u[flip], 1 - w[flip]
+                aa, bb, cc = a[sl][tri], b[sl][tri], c[sl][tri]
+                p = aa + (bb - aa) * u[:, None] + (cc - aa) * w[:, None]
+                px = ((p[:, 0] - x0) * scale).astype(np.int64)
+                py = ((z1 - p[:, 2]) * scale).astype(np.int64)
+                inside = (px >= 0) & (px < size) & (py >= 0) & (py < size)
+                idx = (py * size + px)[inside]
+                h = p[inside, 1]
+                col = rgb * shade[sl][tri][inside, None]
+                order = np.argsort(h, kind="stable")
+                idx, h, col = idx[order], h[order], col[order]
+                up = h > height[idx]
+                idx, h, col = idx[up], h[up], col[up]
+                height[idx] = h  # sorted ascending, so the highest sample at a pixel is written last
+                color[idx] = col
+    empty = ~np.isfinite(height)
+    color[empty] = [0.13, 0.15, 0.17]
+    from PIL import Image, ImageFilter
+    image = Image.fromarray((np.clip(color, 0, 1) ** (1 / 1.1) * 255).astype(np.uint8).reshape(size, size, 3))
+    image = image.filter(ImageFilter.MedianFilter(3))
+    tmp = path.with_name(path.stem + f".{os.getpid()}.png")
+    image.save(tmp)
+    tmp.replace(path)
+
+
+GROUND_MARGIN = 10.0  # metres of ground kept around the box
+
+
+def select_rect(rect, margin=0.0):
+    return (min(rect[0], rect[2]) - margin, min(rect[1], rect[3]) - margin,
+            max(rect[0], rect[2]) + margin, max(rect[1], rect[3]) + margin)
+
+
+def crop_ground(stem, matrix, rect, target):
+    """Keep only the ground triangles over the box, so big tiles don't spill far past the selection."""
+    x0, z0, x1, z1 = rect
+    with np.load(stem + ".npz") as a:
+        arr = {k: a[k] for k in a.files}
+    v = arr["v"].astype(np.float64) @ matrix[:3, :3].T + matrix[:3, 3]
+    used = np.zeros(len(v), bool)
+    for k in [k for k in arr if re.fullmatch(r"t\d+", k)]:
+        t = arr[k]
+        t = t[((t >= 0) & (t < len(v))).all(axis=1)]
+        c = v[t].mean(axis=1)
+        arr[k] = t[(c[:, 0] >= x0) & (c[:, 0] <= x1) & (c[:, 2] >= z0) & (c[:, 2] <= z1)]
+        used[arr[k].ravel()] = True
+    # Drop unused vertices and renumber.
+    new_index = np.cumsum(used) - 1
+    for k in list(arr):
+        if re.fullmatch(r"t\d+", k):
+            arr[k] = new_index[arr[k]].astype(np.int32)
+        elif k in ("v", "n", "uv"):
+            arr[k] = arr[k][used]
+    np.savez(str(target) + ".npz", **arr)
+    return str(target)
+
+
+def select(index, rect, ground=True, props=True, clutter=True):
+    x0, z0, x1, z1 = min(rect[0], rect[2]), min(rect[1], rect[3]), max(rect[0], rect[2]), max(rect[1], rect[3])
+    lo, hi, kind = index["lo"], index["hi"], index["kind"]
+    centre = (lo + hi) / 2
+    inside = (centre[:, 0] >= x0) & (centre[:, 0] <= x1) & (centre[:, 2] >= z0) & (centre[:, 2] <= z1)
+    touches = (hi[:, 0] >= x0) & (lo[:, 0] <= x1) & (hi[:, 2] >= z0) & (lo[:, 2] <= z1)
+    wanted = np.where(kind == 0, touches & ground, inside & np.where(kind == 1, props, clutter))
+    return np.flatnonzero(wanted)
+
+
+STORES = {}
+
+
+def store_for(source, cache, key):
+    if (cache, key) not in STORES:
+        STORES[(cache, key)] = MapCache(source, cache, key)
+    return STORES[(cache, key)]
+
+
+def boxes(index, path):
+    """Compact per-object boxes so the app can count a selection live while dragging."""
+    lo, hi, kind = index["lo"], index["hi"], index["kind"]
+    rows = np.c_[lo[:, 0], lo[:, 2], hi[:, 0], hi[:, 2], kind].round(2).tolist()
+    tmp = path.with_suffix(".writing")
+    tmp.write_text(json.dumps(rows), encoding="utf-8")
+    tmp.replace(path)
+
+
+def overview(source, cache, key):
+    index, _ = load_index(source, cache, key)
+    picture = cache_dir(cache, key) / "overview.png"
+    box_file = cache_dir(cache, key) / "boxes.json"
+    if not picture.is_file():
+        render_overview(index, store_for(source, cache, key), picture)
+    if not box_file.is_file():
+        boxes(index, box_file)
+    return {"overview": str(picture), "boxes": str(box_file), "frame": index["frame"], "plots": plot_spots(index),
+            "houses": HOUSES, "fences": FENCES}
+
+
+def map_list(source, cache):
+    out = []
+    for key, info in MAPS.items():
+        out.append({"key": key, "label": info["label"]})
+    return {"maps": out}
+
+
+def area(source, cache, job):
+    index, _ = load_index(source, cache, job["map"])
+    chosen = select(index, job["rect"], job.get("ground", True), job.get("props", True), job.get("clutter", True))
+    kind = index["kind"][chosen]
+    return {"ground": int((kind == 0).sum()), "props": int((kind == 1).sum()), "clutter": int((kind == 2).sum()),
+            "unique": len({index["renderers"][i]["mesh"] for i in chosen})}
+
+
+def export(source, cache, job, folder):
+    key = job["map"]
+    index, _ = load_index(source, cache, key)
+    store = store_for(source, cache, key)
+    chosen = select(index, job["rect"], job.get("ground", True), job.get("props", True), job.get("clutter", True))
+    nodes = index["nodes"]
+    keep = set()
+    for i in chosen:
+        n = index["renderers"][i]["node"]
+        while n >= 0 and n not in keep:
+            keep.add(n)
+            n = nodes[n]["parent"]
+    # Houses and fences chosen for plot spots inside the box.
+    x0, z0, x1, z1 = select_rect(job["rect"])
+    placed = []
+    spots = {p["id"]: p for p in plot_spots(index)}
+    for spot, choice in (job.get("plots") or {}).items():
+        p = spots.get(int(spot))
+        if p is None or not (x0 <= p["x"] <= x1 and z0 <= p["z"] <= z1):
+            continue
+        for kind, prefix in (("house", "playerhousebase_"), ("fence", "compound_wall_")):
+            if choice.get(kind):
+                placed.append((int(spot), prefix + choice[kind]))
+        n = int(spot)
+        while n >= 0 and n not in keep:
+            keep.add(n)
+            n = nodes[n]["parent"]
+    if not len(chosen) and not placed:
+        raise ValueError("Nothing is inside that box. Drag a bigger area or tick more object types.")
+    order = sorted(keep)
+    remap = {old: new for new, old in enumerate(order)}
+    out = [{"name": nodes[o]["name"], "id": new, "parent": remap.get(nodes[o]["parent"], -1), "active": True,
+            "p": nodes[o]["p"], "r": nodes[o]["r"], "s": nodes[o]["s"]} for new, o in enumerate(order)]
+    mats = {}
+    folder.mkdir(parents=True, exist_ok=True)
+    world = world_matrices(nodes)
+    x0, z0, x1, z1 = select_rect(job["rect"], margin=GROUND_MARGIN)
+    for i in chosen:
+        r = index["renderers"][i]
+        node = out[remap[r["node"]]]
+        node["mesh"] = store.mesh(r["mesh"], r["mesh_name"])
+        if index["kind"][i] == 0:
+            node["mesh"] = crop_ground(node["mesh"], world[r["node"]], (x0, z0, x1, z1), folder / f"ground_{i}")
+        names = []
+        for ref in r["mats"]:
+            name, d = store.material(ref)
+            if d is not None:
+                mats[name] = dict(d, name=name)
+            names.append(name)
+        node["mats"] = names
+    for spot, name in placed:
+        tree = prefab_tree(source, cache, store, PLOT_PREFAB.format(name))
+        base = len(out)
+        for j, n in enumerate(tree["nodes"]):
+            out.append({"name": n["name"], "id": base + j, "active": True, "p": n["p"], "r": n["r"], "s": n["s"],
+                        "parent": remap[spot] if n["parent"] < 0 else base + n["parent"]})
+        for r in tree["renderers"]:
+            node = out[base + r["node"]]
+            node["mesh"] = store.mesh(r["mesh"], r["mesh_name"])
+            names = []
+            for ref in r["mats"]:
+                name_, d = store.material(ref)
+                if d is not None:
+                    mats[name_] = dict(d, name=name_)
+                names.append(name_)
+            node["mats"] = names
+    tmp = folder / "scene.json.writing"
+    tmp.write_text(json.dumps({"nodes": out, "mats": mats, "map": key, "rect": job["rect"]}), encoding="utf-8")
+    tmp.replace(folder / "scene.json")
+    return len(chosen)
+
+
+if __name__ == "__main__":
+    import time
+    cache = Path(sys.argv[1]).resolve()
+    for key in sys.argv[2:] or MAPS:
+        t = time.time()
+        index, _ = load_index(HERE, cache, key)
+        print(key, "index", f"{time.time() - t:.1f}s", "renderers", len(index["renderers"]), "frame", np.round(index["frame"]))
+        t = time.time()
+        render_overview(index, MapCache(HERE, cache, key), cache_dir(cache, key) / "overview.png")
+        print(key, "overview", f"{time.time() - t:.1f}s")

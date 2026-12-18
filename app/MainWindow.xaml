@@ -1,0 +1,411 @@
+<Window x:Class="Porter.MainWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+ xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:local="clr-namespace:Porter"
+ Title="Rob Run Porter" Icon="Porter.ico" Width="1230" Height="820" MinWidth="870" MinHeight="620"
+ FontFamily="Segoe UI" FontSize="13" Foreground="{StaticResource Ink}" UseLayoutRounding="True" WindowStartupLocation="CenterScreen">
+ <Window.Resources>
+  <SolidColorBrush x:Key="Plate" Color="#F1F4F7"/>
+  <Style x:Key="Tab" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+   <Setter Property="Background" Value="#F1F4F7"/><Setter Property="BorderBrush" Value="#F1F4F7"/>
+   <Setter Property="Padding" Value="14,8"/>
+  </Style>
+  <Style x:Key="Panel" TargetType="Border">
+   <Setter Property="CornerRadius" Value="8"/><Setter Property="Background" Value="White"/>
+   <Setter Property="BorderBrush" Value="{StaticResource Line}"/><Setter Property="BorderThickness" Value="1"/>
+  </Style>
+  <Style x:Key="StageLabel" TargetType="TextBlock" BasedOn="{StaticResource {x:Type TextBlock}}">
+   <Setter Property="FontWeight" Value="SemiBold"/><Setter Property="FontSize" Value="20"/>
+   <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+  </Style>
+  <Style x:Key="Field" TargetType="Label">
+   <Setter Property="Foreground" Value="{StaticResource Ink}"/><Setter Property="FontWeight" Value="SemiBold"/>
+   <Setter Property="Padding" Value="0,0,0,4"/>
+  </Style>
+  <Style x:Key="WearablePicker" TargetType="ComboBox" BasedOn="{StaticResource {x:Type ComboBox}}">
+   <Setter Property="Padding" Value="5,2"/>
+   <Setter Property="ItemTemplate">
+    <Setter.Value>
+     <DataTemplate>
+      <Grid Margin="0,1" ToolTip="{Binding Label}">
+       <Grid.ColumnDefinitions><ColumnDefinition Width="36"/><ColumnDefinition/></Grid.ColumnDefinitions>
+       <Border Width="32" Height="32" Background="#EEF3F6" CornerRadius="4" HorizontalAlignment="Left">
+        <Image Source="{Binding Icon}" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
+       </Border>
+       <TextBlock Grid.Column="1" Text="{Binding Label}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="4,0,3,0"/>
+      </Grid>
+     </DataTemplate>
+    </Setter.Value>
+   </Setter>
+  </Style>
+  <Style x:Key="FolderExpander" TargetType="Expander">
+   <Setter Property="Foreground" Value="{StaticResource Ink}"/>
+   <Setter Property="Template">
+    <Setter.Value>
+     <ControlTemplate TargetType="Expander">
+      <StackPanel>
+       <ToggleButton IsChecked="{Binding IsExpanded, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}"
+        Content="{TemplateBinding Header}" ContentTemplate="{TemplateBinding HeaderTemplate}"
+        AutomationProperties.Name="{Binding Path=(AutomationProperties.Name), RelativeSource={RelativeSource TemplatedParent}}"
+        HorizontalContentAlignment="Stretch" FocusVisualStyle="{StaticResource {x:Static SystemParameters.FocusVisualStyleKey}}">
+        <ToggleButton.Template>
+         <ControlTemplate TargetType="ToggleButton">
+          <Border x:Name="HeaderPlate" Background="#F4F7FA" Padding="11,8" CornerRadius="5"
+           BorderThickness="1" BorderBrush="{StaticResource Line}">
+           <Grid>
+            <Grid.ColumnDefinitions><ColumnDefinition Width="19"/><ColumnDefinition/></Grid.ColumnDefinitions>
+            <Path x:Name="Arrow" Data="M 0 0 L 4 4 L 0 8" Stroke="{StaticResource Accent}" StrokeThickness="1.7"
+             StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+             HorizontalAlignment="Left" VerticalAlignment="Center" RenderTransformOrigin=".5,.5"/>
+            <ContentPresenter Grid.Column="1" VerticalAlignment="Center"
+             Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}" RecognizesAccessKey="True"/>
+           </Grid>
+          </Border>
+          <ControlTemplate.Triggers>
+           <Trigger Property="IsMouseOver" Value="True">
+            <Setter TargetName="HeaderPlate" Property="Background" Value="#ECF5F2"/>
+           </Trigger>
+           <Trigger Property="IsChecked" Value="True">
+            <Setter TargetName="HeaderPlate" Property="Background" Value="#E3F0ED"/>
+            <Setter TargetName="Arrow" Property="RenderTransform"><Setter.Value><RotateTransform Angle="90"/></Setter.Value></Setter>
+           </Trigger>
+           <Trigger Property="IsKeyboardFocused" Value="True">
+            <Setter TargetName="HeaderPlate" Property="BorderBrush" Value="#197FC6"/>
+           </Trigger>
+          </ControlTemplate.Triggers>
+         </ControlTemplate>
+        </ToggleButton.Template>
+       </ToggleButton>
+       <ContentPresenter x:Name="FolderContents" Visibility="Collapsed"/>
+      </StackPanel>
+      <ControlTemplate.Triggers>
+       <Trigger Property="IsExpanded" Value="True">
+        <Setter TargetName="FolderContents" Property="Visibility" Value="Visible"/>
+       </Trigger>
+      </ControlTemplate.Triggers>
+     </ControlTemplate>
+    </Setter.Value>
+   </Setter>
+  </Style>
+  <Style x:Key="BuilderExpander" TargetType="Expander" BasedOn="{StaticResource FolderExpander}">
+   <Setter Property="Margin" Value="0,0,0,7"/>
+   <Setter Property="AutomationProperties.Name" Value="{Binding Header, RelativeSource={RelativeSource Self}}"/>
+   <Setter Property="HeaderTemplate">
+    <Setter.Value><DataTemplate><TextBlock Text="{Binding}" FontSize="14" FontWeight="SemiBold"/></DataTemplate></Setter.Value>
+   </Setter>
+  </Style>
+ </Window.Resources>
+ <Grid Background="{StaticResource Plate}">
+  <Grid.RowDefinitions>
+   <RowDefinition Height="64"/><RowDefinition/><RowDefinition Height="33"/>
+  </Grid.RowDefinitions>
+  <Border Background="White" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1">
+   <DockPanel Margin="22,0" LastChildFill="False">
+    <TextBlock Text="Rob Run Porter" VerticalAlignment="Center" FontSize="22" FontWeight="SemiBold" Margin="0,0,27,0"/>
+    <Button x:Name="BrowseTab" Style="{StaticResource Tab}" Content="_Browse models" Click="ShowBrowse" VerticalAlignment="Center" Margin="0,0,6,0"/>
+    <Button x:Name="BuilderTab" Style="{StaticResource Tab}" Content="_Character builder" Click="ShowBuilder" VerticalAlignment="Center" Margin="0,0,6,0"/>
+    <Button x:Name="MapsTab" Style="{StaticResource Tab}" Content="_Maps" Click="ShowMaps" VerticalAlignment="Center"/>
+    <Button DockPanel.Dock="Right" Content="Blender setup" VerticalAlignment="Center" Click="ShowSetup"/>
+   </DockPanel>
+  </Border>
+  <Grid x:Name="BrowsePage" Grid.Row="1" Margin="22,18,22,0">
+   <Grid.ColumnDefinitions><ColumnDefinition Width="1.06*"/><ColumnDefinition Width="14"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+   <Border Style="{StaticResource Panel}">
+    <Grid>
+     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition/></Grid.RowDefinitions>
+     <StackPanel Margin="16,14,16,10">
+      <TextBlock Text="Model library" Style="{StaticResource StageLabel}" Margin="0,0,0,10"/>
+      <Grid>
+       <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="145"/></Grid.ColumnDefinitions>
+       <StackPanel Margin="0,0,8,0">
+        <Label Style="{StaticResource Field}" Target="{Binding ElementName=Search}" Content="_Search models"/>
+        <TextBox x:Name="Search" TextChanged="FilterChanged" ToolTip="Search by model, folder or asset path (Ctrl+F)"/>
+       </StackPanel>
+       <StackPanel Grid.Column="1">
+        <Label Style="{StaticResource Field}" Target="{Binding ElementName=Category}" Content="Category"/>
+        <ComboBox x:Name="Category" SelectionChanged="FilterChanged"/>
+       </StackPanel>
+      </Grid>
+     </StackPanel>
+     <Border Grid.Row="1" Background="#F4F7FA" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,1" Padding="16,6">
+      <DockPanel LastChildFill="False">
+       <TextBlock Text="Categories and models" Style="{StaticResource Caption}"/>
+       <TextBlock x:Name="Count" DockPanel.Dock="Right" Style="{StaticResource Caption}"/>
+      </DockPanel>
+     </Border>
+     <Grid Grid.Row="2" Margin="0,0,0,4">
+      <ListBox x:Name="AssetList" BorderThickness="0" SelectionChanged="AssetChanged"
+       ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.CanContentScroll="True"
+       VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.IsVirtualizingWhenGrouping="True"
+       VirtualizingPanel.VirtualizationMode="Recycling"
+       AutomationProperties.Name="Models">
+       <ListBox.GroupStyle>
+        <GroupStyle>
+         <GroupStyle.Panel>
+          <ItemsPanelTemplate><VirtualizingStackPanel/></ItemsPanelTemplate>
+         </GroupStyle.Panel>
+         <GroupStyle.ContainerStyle>
+          <Style TargetType="GroupItem">
+           <Setter Property="Template">
+            <Setter.Value>
+             <ControlTemplate TargetType="GroupItem">
+              <Expander Style="{StaticResource FolderExpander}" Margin="9,5,9,0" Header="{Binding}" AutomationProperties.Name="{Binding Name}"
+               IsExpanded="{Binding Tag, RelativeSource={RelativeSource AncestorType=ListBox}, Mode=OneWay}">
+               <Expander.HeaderTemplate>
+                <DataTemplate>
+                 <DockPanel>
+                  <TextBlock DockPanel.Dock="Right" Text="{Binding ItemCount, StringFormat=N0}" Style="{StaticResource Caption}"/>
+                  <TextBlock Text="{Binding Name}" FontWeight="SemiBold"/>
+                 </DockPanel>
+                </DataTemplate>
+               </Expander.HeaderTemplate>
+               <ItemsPresenter Margin="0,2,0,2"/>
+              </Expander>
+             </ControlTemplate>
+            </Setter.Value>
+           </Setter>
+          </Style>
+         </GroupStyle.ContainerStyle>
+        </GroupStyle>
+       </ListBox.GroupStyle>
+       <ListBox.ItemTemplate>
+        <DataTemplate>
+         <Grid ToolTip="{Binding Path}">
+          <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <StackPanel>
+           <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+           <TextBlock Text="{Binding Folder}" Style="{StaticResource Caption}" TextTrimming="CharacterEllipsis"/>
+          </StackPanel>
+          <TextBlock Grid.Column="1" Text="{Binding Category}" Style="{StaticResource Caption}" Margin="12,0,4,0" VerticalAlignment="Center"/>
+         </Grid>
+        </DataTemplate>
+       </ListBox.ItemTemplate>
+      </ListBox>
+      <TextBlock x:Name="EmptyLibrary" Text="No matching models. Try another search or category."
+       HorizontalAlignment="Center" VerticalAlignment="Center" Style="{StaticResource Caption}" Visibility="Collapsed"/>
+     </Grid>
+    </Grid>
+   </Border>
+   <Border Grid.Column="2" Style="{StaticResource Panel}">
+    <Grid Margin="14">
+     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+     <Grid Margin="2,0,2,12">
+      <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+      <StackPanel VerticalAlignment="Center">
+       <TextBlock x:Name="AssetTitle" Text="Model preview" Style="{StaticResource StageLabel}"/>
+       <TextBlock x:Name="AssetDetail" Text="Select a model to inspect it in 3D." Style="{StaticResource Caption}" TextTrimming="CharacterEllipsis"/>
+      </StackPanel>
+      <Button x:Name="AssetFrame" Grid.Column="1" Content="Frame" Click="FrameAsset" Margin="8,0,0,0" IsEnabled="False"/>
+     </Grid>
+     <Border Grid.Row="1" CornerRadius="6" Background="#192D3A" Padding="1">
+      <Grid>
+       <local:OrbitView x:Name="AssetView" AutomationProperties.Name="Model 3D viewport"/>
+       <TextBlock x:Name="AssetOverlay" Text="Select a model from the library" Foreground="#DFEAF1"
+        HorizontalAlignment="Center" VerticalAlignment="Center" TextWrapping="Wrap" TextAlignment="Center" Margin="18" IsHitTestVisible="False"/>
+      </Grid>
+     </Border>
+     <TextBlock Grid.Row="2" Text="Drag to orbit   ·   Right-drag to pan   ·   Scroll to zoom   ·   F to frame"
+      Style="{StaticResource Caption}" Margin="2,8,2,11" TextWrapping="Wrap"/>
+     <DockPanel Grid.Row="3" LastChildFill="True">
+      <Button x:Name="AssetSend" DockPanel.Dock="Right" Style="{StaticResource Primary}" Content="Send to Blender"
+       IsEnabled="False" Click="SendAsset"/>
+      <Button x:Name="AssetFolder" DockPanel.Dock="Right" Content="Open export" Click="OpenAssetFolder"
+       IsEnabled="False" Margin="8,0"/>
+      <Button x:Name="AssetRetry" Content="Retry preview" HorizontalAlignment="Left" Click="RetryAsset" Visibility="Collapsed"/>
+     </DockPanel>
+    </Grid>
+   </Border>
+  </Grid>
+  <Grid x:Name="BuilderPage" Grid.Row="1" Margin="22,18,22,0" Visibility="Collapsed">
+   <Grid.ColumnDefinitions><ColumnDefinition Width="375"/><ColumnDefinition Width="14"/><ColumnDefinition/></Grid.ColumnDefinitions>
+   <Border Style="{StaticResource Panel}">
+    <Grid>
+     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/></Grid.RowDefinitions>
+     <Grid Margin="16,14,16,12">
+      <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+      <TextBlock Text="Build a character" Style="{StaticResource StageLabel}" VerticalAlignment="Center"/>
+      <StackPanel Grid.Column="1" Orientation="Horizontal" Margin="6,0,0,0">
+       <Button Content="Randomize" Click="RandomizeCharacter" Margin="0,0,5,0" Padding="8,7"/>
+       <Button Content="Reset" Click="ResetCharacter" Padding="8,7"/>
+      </StackPanel>
+     </Grid>
+     <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+      <StackPanel Margin="16,0,16,14">
+       <Expander x:Name="BodySection" Style="{StaticResource BuilderExpander}" Header="Body and outfit">
+        <StackPanel Margin="10,9,10,9">
+         <Label Style="{StaticResource Field}" Target="{Binding ElementName=Rig}" Content="Base character"/>
+         <ComboBox x:Name="Rig" SelectionChanged="RigChanged"/>
+         <Label Style="{StaticResource Field}" Target="{Binding ElementName=Body}" Content="Outfit" Margin="0,8,0,0"/>
+         <ComboBox x:Name="Body" Style="{StaticResource WearablePicker}" SelectionChanged="PartChanged"/>
+        </StackPanel>
+       </Expander>
+       <Expander x:Name="HeadSection" Style="{StaticResource BuilderExpander}" Header="Head, hair and face">
+        <StackPanel Margin="10,9,10,9">
+         <Grid>
+          <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="8"/><ColumnDefinition/></Grid.ColumnDefinitions>
+          <StackPanel>
+           <Label Target="{Binding ElementName=Head}" Style="{StaticResource Field}" Content="Head"/>
+           <ComboBox x:Name="Head" Style="{StaticResource WearablePicker}" SelectionChanged="PartChanged"/>
+           <Label Target="{Binding ElementName=Beard}" Style="{StaticResource Field}" Content="Facial hair" Margin="0,8,0,0"/>
+           <ComboBox x:Name="Beard" Style="{StaticResource WearablePicker}" SelectionChanged="PartChanged"/>
+          </StackPanel>
+          <StackPanel Grid.Column="2">
+           <Label Target="{Binding ElementName=Hair}" Style="{StaticResource Field}" Content="Hair"/>
+           <ComboBox x:Name="Hair" Style="{StaticResource WearablePicker}" SelectionChanged="PartChanged"/>
+           <Label Target="{Binding ElementName=Mask}" Style="{StaticResource Field}" Content="Headgear" Margin="0,8,0,0"/>
+           <ComboBox x:Name="Mask" Style="{StaticResource WearablePicker}" SelectionChanged="PartChanged"/>
+          </StackPanel>
+         </Grid>
+        </StackPanel>
+       </Expander>
+       <Expander x:Name="AccessorySection" Style="{StaticResource BuilderExpander}" Header="Backpack and keychain">
+        <StackPanel Margin="10,9,10,9">
+         <Grid>
+          <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="8"/><ColumnDefinition/></Grid.ColumnDefinitions>
+          <StackPanel>
+           <Label Target="{Binding ElementName=Bag}" Style="{StaticResource Field}" Content="Backpack"/>
+           <ComboBox x:Name="Bag" Style="{StaticResource WearablePicker}" SelectionChanged="PartChanged"/>
+          </StackPanel>
+          <StackPanel Grid.Column="2">
+           <Label Target="{Binding ElementName=Keychain}" Style="{StaticResource Field}" Content="Keychain"/>
+           <ComboBox x:Name="Keychain" Style="{StaticResource WearablePicker}" SelectionChanged="PartChanged"/>
+          </StackPanel>
+         </Grid>
+         <TextBlock x:Name="KeychainHint" Text="Choose a backpack to add a keychain." Style="{StaticResource Caption}" Margin="0,4,0,0"/>
+        </StackPanel>
+       </Expander>
+       <Expander x:Name="PoseSection" Header="Held item and animation" Style="{StaticResource BuilderExpander}">
+         <StackPanel Margin="10,9,10,9">
+          <Label Style="{StaticResource Field}" Content="Search held items" Target="{Binding ElementName=HeldSearch}"/>
+          <TextBox x:Name="HeldSearch" TextChanged="HeldFilterChanged" Margin="0,0,0,4"/>
+          <ComboBox x:Name="Held" SelectionChanged="HeldChanged" AutomationProperties.Name="Held item"/>
+          <Label Style="{StaticResource Field}" Content="Search animations" Target="{Binding ElementName=ClipSearch}" Margin="0,8,0,0"/>
+          <TextBox x:Name="ClipSearch" TextChanged="ClipFilterChanged" Margin="0,0,0,4"/>
+          <ComboBox x:Name="AnimationChoice" SelectionChanged="PartChanged" AutomationProperties.Name="Animation"/>
+          <CheckBox x:Name="FullClip" Content="Export full animation" Margin="0,8,0,0" IsEnabled="False"
+           ToolTip="Blender receives every keyframe. The viewport shows the opening pose."/>
+         </StackPanel>
+       </Expander>
+      </StackPanel>
+     </ScrollViewer>
+    </Grid>
+   </Border>
+   <Border Grid.Column="2" Style="{StaticResource Panel}">
+    <Grid Margin="14">
+     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+     <Grid Margin="2,0,2,12">
+      <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+      <StackPanel VerticalAlignment="Center">
+       <TextBlock Text="Character preview" Style="{StaticResource StageLabel}"/>
+       <TextBlock x:Name="CharacterDetail" Text="Changes appear here automatically." Style="{StaticResource Caption}" TextTrimming="CharacterEllipsis"/>
+      </StackPanel>
+      <StackPanel Grid.Column="1" Orientation="Horizontal" Margin="8,0,0,0">
+       <Button x:Name="CharacterFront" Click="FrontCharacter" Content="Front" Margin="0,0,6,0" IsEnabled="False"/>
+       <Button x:Name="CharacterFrame" Click="FrameCharacter" Content="Frame" IsEnabled="False"/>
+      </StackPanel>
+     </Grid>
+     <Border Grid.Row="1" CornerRadius="6" Background="#192D3A" Padding="1">
+      <Grid>
+       <local:OrbitView x:Name="CharacterView" AutomationProperties.Name="Character 3D viewport"/>
+       <Border x:Name="CharacterBanner" Background="#ED152935" CornerRadius="5" Padding="12,6"
+        VerticalAlignment="Top" HorizontalAlignment="Center" Margin="10" IsHitTestVisible="False">
+        <TextBlock x:Name="CharacterOverlay" Text="Building character…" Foreground="#E8F4F6" TextWrapping="Wrap" TextAlignment="Center"/>
+       </Border>
+      </Grid>
+     </Border>
+     <TextBlock Grid.Row="2" Text="Drag to orbit   ·   Right-drag to pan   ·   Scroll to zoom   ·   F to frame"
+      Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="2,8,2,10"/>
+     <Grid Grid.Row="3">
+      <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+      <StackPanel Grid.Column="0" Orientation="Horizontal">
+       <Button x:Name="CharacterRetry" Content="Retry preview" Click="RetryCharacter" Visibility="Collapsed" Margin="0,0,6,0"/>
+       <Button x:Name="CharacterFolder" Content="Open export" Click="OpenCharacterFolder" IsEnabled="False"/>
+      </StackPanel>
+      <Button x:Name="CharacterSend" Grid.Column="1" Style="{StaticResource Primary}" Content="Send to Blender"
+       Click="SendCharacter" IsEnabled="False" Margin="8,0,0,0"/>
+     </Grid>
+    </Grid>
+   </Border>
+  </Grid>
+  <Grid x:Name="MapsPage" Grid.Row="1" Margin="22,18,22,0" Visibility="Collapsed">
+   <Grid.ColumnDefinitions><ColumnDefinition Width="1.06*"/><ColumnDefinition Width="14"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+   <Border Style="{StaticResource Panel}">
+    <Grid Margin="14">
+     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+     <Grid Margin="2,0,2,10">
+      <Grid.ColumnDefinitions><ColumnDefinition Width="170"/><ColumnDefinition/></Grid.ColumnDefinitions>
+      <ComboBox x:Name="MapPicker" SelectionChanged="MapChanged" DisplayMemberPath="Label" ToolTip="Which map to show"/>
+      <WrapPanel Grid.Column="1" VerticalAlignment="Center" Margin="14,0,0,0">
+       <CheckBox x:Name="MapGround" Content="Ground" IsChecked="True" Margin="0,0,14,0" Click="MapOptionChanged"
+        ToolTip="Terrain tiles and road surfaces that touch the box"/>
+       <CheckBox x:Name="MapProps" Content="Buildings and props" IsChecked="True" Margin="0,0,14,0" Click="MapOptionChanged"
+        ToolTip="Rocks, fences, signs, structures and other objects whose centre is inside the box"/>
+       <CheckBox x:Name="MapClutter" Content="Small clutter" IsChecked="True" Click="MapOptionChanged"
+        ToolTip="Objects smaller than 1.2 m, such as cans, bottles and small debris"/>
+      </WrapPanel>
+     </Grid>
+     <TextBlock Grid.Row="1" x:Name="MapCount" Style="{StaticResource Caption}" Margin="2,0,2,8"
+      Text="Drag a box on the map to choose an area."/>
+     <Border Grid.Row="2" x:Name="PlotPanel" Background="{StaticResource Well}" CornerRadius="5" Padding="10,8" Margin="0,0,0,8" Visibility="Collapsed">
+      <StackPanel>
+       <TextBlock x:Name="PlotHint" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,0,0,6"
+        Text="Houses: click a circle on the map to choose that plot, then pick a house and fence."/>
+       <WrapPanel>
+        <TextBlock x:Name="PlotName" Text="No plot selected" FontWeight="SemiBold" VerticalAlignment="Center" Width="92"/>
+        <ComboBox x:Name="PlotHouse" Width="140" Margin="0,0,8,4" SelectionChanged="PlotChoiceChanged" DisplayMemberPath="Label" IsEnabled="False" ToolTip="House on this plot"/>
+        <ComboBox x:Name="PlotFence" Width="170" Margin="0,0,8,4" SelectionChanged="PlotChoiceChanged" DisplayMemberPath="Label" IsEnabled="False" ToolTip="Fence around this plot"/>
+        <Button x:Name="PlotAll" Content="Use on all plots" Click="PlotUseOnAll" IsEnabled="False" Margin="0,0,6,4"/>
+        <Button Content="Clear houses" Click="PlotClear" Margin="0,0,0,4"/>
+       </WrapPanel>
+      </StackPanel>
+     </Border>
+     <Border Grid.Row="3" x:Name="MapFrame" CornerRadius="6" Background="#192D3A" ClipToBounds="True"
+      MouseWheel="MapWheel" MouseDown="MapMouseDown" MouseMove="MapMouseMove" MouseUp="MapMouseUp" SizeChanged="MapResized"
+      Cursor="Cross" AutomationProperties.Name="Map overview">
+      <Grid>
+       <Canvas x:Name="MapLayer" Width="2048" Height="2048" HorizontalAlignment="Left" VerticalAlignment="Top">
+        <Canvas.RenderTransform><MatrixTransform x:Name="MapTransform"/></Canvas.RenderTransform>
+        <Image x:Name="MapImage" Width="2048" Height="2048" RenderOptions.BitmapScalingMode="HighQuality"/>
+        <Rectangle x:Name="MapBox" Stroke="#FFD15A" Fill="#33FFD15A" Visibility="Collapsed" IsHitTestVisible="False"/>
+        <Canvas x:Name="PlotLayer" IsHitTestVisible="False"/>
+       </Canvas>
+       <TextBlock x:Name="MapOverlay" Text="Choose a map" Foreground="#DFEAF1" HorizontalAlignment="Center" VerticalAlignment="Center"
+        TextWrapping="Wrap" TextAlignment="Center" Margin="18" IsHitTestVisible="False"/>
+      </Grid>
+     </Border>
+     <TextBlock Grid.Row="4" Text="Drag to select an area   ·   Scroll to zoom   ·   Right-drag to move   ·   Double-click to fit"
+      Style="{StaticResource Caption}" Margin="2,8,2,0" TextWrapping="Wrap"/>
+    </Grid>
+   </Border>
+   <Border Grid.Column="2" Style="{StaticResource Panel}">
+    <Grid Margin="14">
+     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+     <Grid Margin="2,0,2,12">
+      <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+      <StackPanel VerticalAlignment="Center">
+       <TextBlock x:Name="AreaTitle" Text="Area preview" Style="{StaticResource StageLabel}"/>
+       <TextBlock x:Name="AreaDetail" Text="The selected area appears here in 3D." Style="{StaticResource Caption}" TextTrimming="CharacterEllipsis"/>
+      </StackPanel>
+      <Button x:Name="AreaFrame" Grid.Column="1" Content="Frame" Click="FrameArea" Margin="8,0,0,0" IsEnabled="False"/>
+     </Grid>
+     <Border Grid.Row="1" CornerRadius="6" Background="#192D3A" Padding="1">
+      <Grid>
+       <local:OrbitView x:Name="AreaView" AutomationProperties.Name="Map area 3D viewport"/>
+       <TextBlock x:Name="AreaOverlay" Text="Drag a box on the map" Foreground="#DFEAF1"
+        HorizontalAlignment="Center" VerticalAlignment="Center" TextWrapping="Wrap" TextAlignment="Center" Margin="18" IsHitTestVisible="False"/>
+      </Grid>
+     </Border>
+     <TextBlock Grid.Row="2" Text="Drag to orbit   ·   Right-drag to pan   ·   Scroll to zoom   ·   F to frame"
+      Style="{StaticResource Caption}" Margin="2,8,2,11" TextWrapping="Wrap"/>
+     <DockPanel Grid.Row="3" LastChildFill="True">
+      <Button x:Name="AreaSend" DockPanel.Dock="Right" Style="{StaticResource Primary}" Content="Send to Blender"
+       IsEnabled="False" Click="SendArea"/>
+      <Button x:Name="AreaFolder" DockPanel.Dock="Right" Content="Open export" Click="OpenAreaFolder"
+       IsEnabled="False" Margin="8,0"/>
+      <Button x:Name="AreaRetry" Content="Retry preview" HorizontalAlignment="Left" Click="RetryArea" Visibility="Collapsed"/>
+     </DockPanel>
+    </Grid>
+   </Border>
+  </Grid>
+  <TextBlock x:Name="Status" Grid.Row="2" Margin="23,0" VerticalAlignment="Center" Style="{StaticResource Caption}"
+   Text="Select a model to preview it." TextTrimming="CharacterEllipsis" AutomationProperties.LiveSetting="Polite"/>
+ </Grid>
+</Window>

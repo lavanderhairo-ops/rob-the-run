@@ -1,0 +1,20 @@
+# Never commit anything that came out of the game
+*.bundle
+index.json
+parts.json
+clips.json
+cabmap.json
+setup.json
+wearable-icons.zip
+*.npz
+*.rrp
+data/
+cache/
+desktop-cache/
+out/
+thumbs/
+dist/
+bin/
+obj/
+__pycache__/
+*.pyc

@@ -1,0 +1,57 @@
+"""Scan character customizer descriptions -> parts.json (slot, name, gender, meshes, materials as pointers)."""
+import UnityPy, os, json, time
+import sys
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import paths
+BUN = str(paths.BUNDLES)
+IDX = json.load(open(paths.DATA / 'index.json'))
+t0 = time.time()
+names = sorted({d for b, ds in IDX['deps'].items() if b.startswith('character') for d in ds})
+env = UnityPy.load(*[os.path.join(BUN, b) for b in names])
+cab2bun = {}
+for bn, bf in env.files.items():
+    for cab in getattr(bf, 'files', {}): cab2bun[cab] = os.path.basename(bn)
+print('loaded', len(names), f'{time.time()-t0:.0f}s', flush=True)
+
+SLOT_FIELDS = ('Lods', 'Materials', 'Material', 'Meshes', 'Mesh')
+parts = []
+for o in env.objects:
+    if o.type.name != 'MonoBehaviour': continue
+    try: t = o.read_typetree()
+    except Exception: continue
+    nm = t.get('m_Name', '')
+    if not any(k in t for k in ('Lods', 'Materials', 'Material')): continue
+    bun = cab2bun.get(o.assets_file.name, '')
+    low = (bun + ' ' + nm).lower()
+    def has(*w): return any(x in low for x in w)
+    if 'characterbagsviewdescription' in low or nm.startswith('bag'): slot = 'bag'
+    elif has('copbodies'): slot = 'mask' if 'mask' in low else 'body'
+    elif has('fbodiesviewdescription', 'bodiesviewdescription', 'prisonbody', 'prisoner'): slot = 'body'
+    elif has('fheadsviewdescription', 'headsviewdescription'): slot = 'head'
+    elif has('nakedviewdescription'): slot = 'naked'
+    elif has('fhair', 'character-hair'): slot = 'hair'
+    elif has('beard'): slot = 'beard'
+    elif has('character-mask', 'facemask'): slot = 'mask'
+    elif has('keychain'): slot = 'keychain'
+    else: slot = 'other'
+    female = nm.lower().startswith('f_') or has('woman', 'fbodies', 'fheads', 'fhair', 'f_naked', 'f_prison')
+    parts.append({'id': f'{o.assets_file.name}:{o.path_id}', 'name': nm, 'slot': slot,
+                  'gender': 'f' if female else ('m' if (nm.lower().startswith('m_') or slot in ('beard',) or has('man', 'bodiesview', 'headsview', 'character-hair')) else 'any'),
+                  'bundle': bun, 'fields': sorted(k for k in t if k not in ('m_GameObject', 'm_Script', 'm_Enabled', 'm_Name'))})
+# hair / beard / mask: *_meshes + *_materials pairs -> merge
+merged, pairs = [], {}
+for p in parts:
+    for suf in ('_meshes', '_materials'):
+        if p['name'].endswith(suf):
+            pairs.setdefault((p['bundle'], p['name'][:-len(suf)]), {})[suf] = p; break
+    else:
+        merged.append(p)
+for (bun, base), d in pairs.items():
+    m, mt = d.get('_meshes'), d.get('_materials')
+    p = dict(m or mt); p['name'] = base; p['id'] = (m or {}).get('id'); p['mat_id'] = (mt or {}).get('id')
+    if p['id']: merged.append(p)
+json.dump(merged, open(paths.DATA / 'parts.json', 'w'), indent=0)
+from collections import Counter
+print('parts', len(merged), Counter((p['slot'], p['gender']) for p in merged), f'{time.time()-t0:.0f}s', flush=True)
+
