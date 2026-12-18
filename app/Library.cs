@@ -1,6 +1,7 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
+using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
@@ -392,7 +393,37 @@ internal sealed partial class Library
         return (await output, await error, process.ExitCode);
     }
 
-    public async Task SendAsync(string folder, string name)
+    /// <summary>Blender's add-on asks the app to edit a character it imported: {"edit": job, "rig": name}.</summary>
+    public event Action<CharacterJob, string>? EditRequested;
+
+    public void ListenForBlender()
+    {
+        _ = Task.Run(async () =>
+        {
+            TcpListener listener;
+            try { listener = new TcpListener(IPAddress.Loopback, 38631); listener.Start(); }
+            catch (SocketException) { return; }  // another copy of the app has the port
+            using var stop = closing.Token.Register(listener.Stop);
+            while (!closing.IsCancellationRequested)
+            {
+                try
+                {
+                    using var client = await listener.AcceptTcpClientAsync(closing.Token);
+                    using var reader = new StreamReader(client.GetStream(), Encoding.UTF8);
+                    using var doc = JsonDocument.Parse(await reader.ReadToEndAsync(closing.Token));
+                    var root = doc.RootElement;
+                    var job = root.GetProperty("edit").Deserialize<CharacterJob>(Json);
+                    if (job != null)
+                        EditRequested?.Invoke(job, root.GetProperty("rig").GetString() ?? "");
+                }
+                catch (OperationCanceledException) { return; }
+                catch (Exception problem) when (problem is IOException or JsonException or SocketException
+                    or KeyNotFoundException or InvalidOperationException) { }
+            }
+        });
+    }
+
+    public async Task SendAsync(string folder, string name, string? replace = null)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(closing.Token);
         timeout.CancelAfter(TimeSpan.FromSeconds(4));
@@ -400,7 +431,7 @@ internal sealed partial class Library
         try
         {
             await client.ConnectAsync("127.0.0.1", 38630, timeout.Token);
-            await client.GetStream().WriteAsync(JsonSerializer.SerializeToUtf8Bytes(new { dir = folder, name }, Json),
+            await client.GetStream().WriteAsync(JsonSerializer.SerializeToUtf8Bytes(new { dir = folder, name, replace }, Json),
                 timeout.Token);
             client.Client.Shutdown(SocketShutdown.Send);
         }

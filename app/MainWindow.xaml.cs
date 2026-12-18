@@ -23,6 +23,7 @@ public partial class MainWindow : Window
     bool binding = true, characterVisible, mapsVisible, hasCharacter, sendingAsset, sendingCharacter, closed;
     Prepared? currentAsset, currentCharacter;
     string gender = "m";
+    string? editingRig;  // set while editing a character that came from Blender
     string browseStatus = "Select a model to preview it.";
     string characterStatus = "Pick an outfit, then add any accessories you want.";
 
@@ -58,7 +59,45 @@ public partial class MainWindow : Window
                 e.Handled = true;
             }
         };
+        library.EditRequested += (job, rig) => Dispatcher.BeginInvoke(() => EditFromBlender(job, rig));
+        library.ListenForBlender();
         ConfigureQa(args);
+    }
+
+    void EditFromBlender(CharacterJob job, string rig)
+    {
+        if (closed)
+            return;
+        binding = true;
+        gender = job.Gender == "f" ? "f" : "m";
+        Rig.SelectedItem = Rig.Items.OfType<Choice>().FirstOrDefault(c => c.Value == gender);
+        FillParts(false);
+        string SlotOf(Part p) => p.Slot == "naked" ? "body" : p.Slot;
+        var chosen = job.Parts.Select(id => library.Parts.FirstOrDefault(p => p.Id == id)).OfType<Part>().ToArray();
+        void Pick(Func<string, bool> which)
+        {
+            foreach (var part in chosen.Where(p => which(SlotOf(p)) && slots.ContainsKey(SlotOf(p))))
+            {
+                var box = slots[SlotOf(part)];
+                box.SelectedItem = box.Items.OfType<Choice>().FirstOrDefault(c => c.Value == part.Id) ?? box.SelectedItem;
+            }
+        }
+        Pick(slot => slot is "head" or "bag");  // these decide which beards and keychains are listed
+        FillParts(true);
+        Pick(slot => slot is not ("head" or "bag"));
+        HeldSearch.Clear();
+        ClipSearch.Clear();
+        FillHeld(false);
+        Held.SelectedItem = Held.Items.OfType<Choice>().FirstOrDefault(c => c.Value == job.Gun) ?? Held.Items[0];
+        FillClips(job.Anim, false);
+        FullClip.IsChecked = job.Whole;
+        binding = false;
+        editingRig = rig;
+        CharacterSend.Content = "Update in Blender";
+        SwitchPage(1);
+        Activate();
+        _ = UpdateCharacterAsync(resetCamera: true);
+        CharacterStatus($"Editing {rig} from Blender. Change parts, then Update in Blender. Reset starts a new character.");
     }
 
     partial void ConfigureQa(string[] args);
@@ -364,6 +403,8 @@ public partial class MainWindow : Window
     void ResetCharacter(object sender, RoutedEventArgs e)
     {
         binding = true;
+        editingRig = null;
+        CharacterSend.Content = "Send to Blender";
         gender = "m";
         Rig.SelectedIndex = 0;
         HeldSearch.Clear();
@@ -425,7 +466,7 @@ public partial class MainWindow : Window
             CharacterBanner.Visibility = Visibility.Collapsed;
             CharacterFrame.IsEnabled = CharacterFront.IsEnabled = true;
             CharacterSend.IsEnabled = CharacterFolder.IsEnabled = !sendingCharacter;
-            CharacterStatus("Ready to send the rigged character to Blender.");
+            CharacterStatus(editingRig != null ? $"Editing {editingRig}: press Update in Blender to swap its outfit." : "Ready to send the rigged character to Blender.");
         }
         catch (OperationCanceledException) when (cancel.IsCancellationRequested || closed) { }
         catch (Exception problem)
@@ -480,8 +521,10 @@ public partial class MainWindow : Window
             var folder = (await library.PrepareAsync("character-export", job, CancellationToken.None)).Folder!;
             if (send)
             {
-                await library.SendAsync(folder, name);
-                CharacterStatus("Sent character. Check the Rob Run panel in Blender for the import result.");
+                await library.SendAsync(folder, name, editingRig);
+                CharacterStatus(editingRig != null
+                    ? $"Updated {editingRig} in Blender. Its pose and animation stay as they were."
+                    : "Sent character. Check the Rob Run panel in Blender for the import result.");
             }
             else
             {

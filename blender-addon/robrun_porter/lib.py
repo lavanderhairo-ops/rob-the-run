@@ -188,6 +188,34 @@ def rig(info, tag):
         md = ob.modifiers.new('Armature', 'ARMATURE'); md.object = ao
         md.use_deform_preserve_volume = True  # no pinched joints
         ob.data.shade_smooth()  # flat faces showed as triangles when a joint bends
+        # game meshes come in pieces split at texture seams: weld them so joints bend as one surface
+        if 'head' not in ob.name.lower():  # heads keep lip and eyelid splits
+            import bmesh
+            bm = bmesh.new(); bm.from_mesh(ob.data)
+            bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=0.0005)
+            bm.to_mesh(ob.data); bm.free()
+            # stored normals differ per piece: they made lighting steps at seams
+            if 'custom_normal' in ob.data.attributes:
+                ob.data.attributes.remove(ob.data.attributes['custom_normal'])
+            elif ob.data.has_custom_normals:
+                with bpy.context.temp_override(object=ob): bpy.ops.mesh.customdata_custom_splitnormals_clear()
+        if 'head' not in ob.name.lower():  # faces keep their shape; bodies get rounder joints
+            cs = ob.modifiers.new('RR smooth', 'CORRECTIVE_SMOOTH')  # rounds elbows and knees
+            cs.rest_source = 'ORCO'; cs.smooth_type = 'LENGTH_WEIGHTED'; cs.iterations = 6
+            cs.factor = 0.5; cs.use_only_smooth = True
+            # leave open edges (neck, cuffs) where they are, or a gap opens to the next mesh
+            import bmesh
+            bm = bmesh.new(); bm.from_mesh(ob.data); edge = {v.index for v in bm.verts if v.is_boundary}
+            near = {e.other_vert(v).index for v in bm.verts if v.index in edge for e in v.link_edges} - edge
+            bm.free()
+            vg = ob.vertex_groups.new(name='RR smooth')
+            vg.add([i for i in range(len(ob.data.vertices)) if i not in edge and i not in near], 1.0, 'REPLACE')
+            if near: vg.add(list(near), 0.4, 'REPLACE')
+            cs.vertex_group = 'RR smooth'
+        # game meshes are low-poly: bent joints and the neck show flat triangles
+        if not any(k in ob.name.lower() for k in ('brow', 'beard', 'lash', 'hair')):  # cards stay as they are
+            sd = ob.modifiers.new('RR subdiv', 'SUBSURF'); sd.levels = 1; sd.render_levels = 2
+            sd.uv_smooth = 'PRESERVE_BOUNDARIES'
     # rigid parts (hair, masks, gun): follow the nearest bone above them
     for ob, k in info.get('attach', []):
         p = nodes[k]['parent']
@@ -197,6 +225,7 @@ def rig(info, tag):
         ob.parent = ao; ob.parent_type = 'BONE'; ob.parent_bone = nodes[p]['name']
         bpy.context.view_layer.update()
         ob.matrix_world = mw
+    unify_skin([ob for ob, *_ in sk])
     # the game turns the forearm twist bones with the hand; do the same here
     for side in 'RL':
         tw, hand = f'{side}_armTwist_jnt', f'{side}_arm_3_jnt'
@@ -257,3 +286,57 @@ def animate(info, ao, A):
             if A['frames'] > 1:
                 pb.keyframe_insert('location', frame=f + 1); pb.keyframe_insert('rotation_quaternion', frame=f + 1)
     return act
+
+
+def _lin(c):
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def unify_skin(meshes):
+    """One skin tone for all skin (MSA alpha = skin mask), like the game: texture pieces differ slightly."""
+    mats = {m for ob in meshes for m in ob.data.materials
+            if m and m.use_nodes and any(k in m.name.lower() for k in ('body', 'head', 'naked'))}
+    tone = None
+    for m in sorted(mats, key=lambda m: 'head' not in m.name.lower()):
+        imgs = {k: next((n.image for n in m.node_tree.nodes if n.type == 'TEX_IMAGE' and n.image
+                         and k in n.image.name), None) for k in ('BaseMap', 'MSA')}
+        if not all(imgs.values()): continue
+        b, k = imgs['BaseMap'], imgs['MSA']
+        px, mk = b.pixels[:], k.pixels[:]
+        bw, bh, kw, kh = b.size[0], b.size[1], k.size[0], k.size[1]
+        acc, n = [0.0, 0.0, 0.0], 0
+        for y in range(0, bh, 8):
+            for x in range(0, bw, 8):
+                if mk[((y * kh // bh) * kw + x * kw // bw) * 4 + 3] > 0.5:
+                    i = (y * bw + x) * 4; acc = [acc[c] + px[i + c] for c in range(3)]; n += 1
+        if n: tone = [_lin(v / n) for v in acc]; break
+    if not tone: return
+    L0 = max(0.2126 * tone[0] + 0.7152 * tone[1] + 0.0722 * tone[2], 1e-3)
+    for m in mats:
+        nt = m.node_tree; N = nt.nodes
+        bsdf = next((n for n in N if n.type == 'BSDF_PRINCIPLED'), None)
+        msa = next((n for n in N if n.type == 'TEX_IMAGE' and n.image and 'MSA' in n.image.name), None)
+        if not bsdf or not msa or not bsdf.inputs['Base Color'].links or N.get('RR skin'): continue
+        src = bsdf.inputs['Base Color'].links[0].from_socket
+        bw = N.new('ShaderNodeRGBToBW'); nt.links.new(src, bw.inputs[0])
+        ma = N.new('ShaderNodeMath'); ma.operation = 'MULTIPLY_ADD'
+        nt.links.new(bw.outputs[0], ma.inputs[0]); ma.inputs[1].default_value = 0.2 / L0; ma.inputs[2].default_value = 0.8
+        cc = N.new('ShaderNodeCombineColor')
+        for i in range(3): nt.links.new(ma.outputs[0], cc.inputs[i])
+        rgb = N.new('ShaderNodeRGB'); rgb.outputs[0].default_value = (*tone, 1)
+        mul = N.new('ShaderNodeMix'); mul.data_type = 'RGBA'; mul.blend_type = 'MULTIPLY'; mul.inputs['Factor'].default_value = 1
+        nt.links.new(rgb.outputs[0], mul.inputs[6]); nt.links.new(cc.outputs[0], mul.inputs[7])
+        mr = N.new('ShaderNodeMapRange'); mr.inputs['From Min'].default_value = 0.3; mr.inputs['From Max'].default_value = 0.6
+        nt.links.new(msa.outputs['Alpha'], mr.inputs['Value'])
+        # only skin-coloured pixels: the mask also covers fabric fibres at cuffs and collars
+        sep = N.new('ShaderNodeSeparateColor'); nt.links.new(src, sep.inputs[0])
+        div = N.new('ShaderNodeMath'); div.operation = 'DIVIDE'
+        nt.links.new(sep.outputs[1], div.inputs[0]); nt.links.new(sep.outputs[0], div.inputs[1])
+        gate = N.new('ShaderNodeMapRange'); gate.name = 'RR skin gate'
+        gate.inputs['From Min'].default_value = 0.2; gate.inputs['From Max'].default_value = 0.32
+        nt.links.new(div.outputs[0], gate.inputs['Value'])
+        both = N.new('ShaderNodeMath'); both.operation = 'MULTIPLY'
+        nt.links.new(mr.outputs[0], both.inputs[0]); nt.links.new(gate.outputs[0], both.inputs[1])
+        mix = N.new('ShaderNodeMix'); mix.name = 'RR skin'; mix.data_type = 'RGBA'
+        nt.links.new(both.outputs[0], mix.inputs['Factor']); nt.links.new(src, mix.inputs[6]); nt.links.new(mul.outputs[2], mix.inputs[7])
+        nt.links.new(mix.outputs[2], bsdf.inputs['Base Color'])
