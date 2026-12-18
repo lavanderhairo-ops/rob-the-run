@@ -7,7 +7,7 @@ from UnityPy.helpers.MeshHelper import MeshHandler
 out, target, filt = sys.argv[1], sys.argv[2], sys.argv[3]
 files = sorted({f for g in sys.argv[4:] for f in glob.glob(g)})
 lazy_map = os.environ.get('ROBRUN_CABMAP')
-if lazy_map and files and (target.startswith('MESH:') or target.endswith(('.prefab', '.fbx'))):
+if lazy_map and files and (target.startswith('MESH:') or target.lower().endswith(('.prefab', '.fbx'))):
     # Open only the item's own bundle; dependencies load on demand through the cab map.
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from pathlib import Path
@@ -32,7 +32,7 @@ if target.startswith('SCENE:'):
 elif target.startswith('MESH:'):
     for o in env.objects:
         if o.type.name == 'Mesh' and o.peek_name() == target[5:]: mesh_only = o; break
-elif target.endswith(('.prefab', '.fbx')):
+elif target.lower().endswith(('.prefab', '.fbx')):
     if lazy_map:
         # Lazy dependency loading can add files while UnityPy builds its container index.
         hits = [v for f in list(env.cabs.values()) if (c := getattr(f, 'container', None))
@@ -94,6 +94,9 @@ def mesh(p, tf_paths=None):
     arr = {'v': np.array(h.m_Vertices, np.float32).reshape(nv, -1)[:, :3]}
     if h.m_Normals is not None and len(h.m_Normals): arr['n'] = np.array(h.m_Normals, np.float32).reshape(nv, -1)[:, :3]
     if h.m_UV0 is not None and len(h.m_UV0): arr['uv'] = np.array(h.m_UV0, np.float32).reshape(nv, -1)[:, :2]
+    if h.m_Colors is not None and len(h.m_Colors):  # vehicle paint zones live in vertex colours
+        c = np.array(h.m_Colors, np.float32).reshape(nv, -1)[:, :4]
+        arr['vc'] = (c if c.max() > 1.5 else c * 255).clip(0, 255).astype(np.uint8)
     for i, t in enumerate(tris): arr[f't{i}'] = np.array(t, np.int32).reshape(-1, 3)
     if h.m_BoneIndices is not None and len(h.m_BoneIndices):
         arr['bi'] = np.array(h.m_BoneIndices, np.int32).reshape(arr['v'].shape[0], -1)
@@ -132,6 +135,27 @@ else:
     for t in scene_roots:
         try: walk(t, 0, True)
         except Exception as e: print('root fail', e)
+# Meshes the game textures at run time: their model file only holds the placeholder "Lit" material.
+# (INFERENCE from names: the cash piles use these materials; the game files do not link them.)
+RUNTIME_MATS = [(r'^TaxCash_', 'MoneyPiles', 'shared-environment-plot_assets_all.bundle'),
+                (r'^Cash_0\d', 'Cash', 'shared-environment-city_assets_all.bundle')]
+class _Ptr:
+    def __init__(self, o): self.o = o; self.m_PathID = o.path_id
+    def read(self): return self.o.read()
+_found = {}
+for n in nodes:
+    if 'mesh' not in n or any(m and mats.get(m, {}).get('tex') for m in n.get('mats') or []): continue
+    for rxs, mname, bname in RUNTIME_MATS:
+        if not re.search(rxs, n['name']): continue
+        if mname not in _found:
+            _found[mname] = None
+            try:
+                benv = UnityPy.load(os.path.join(os.path.dirname(os.path.abspath(sys.argv[4])), bname))
+                o = next((o for o in benv.objects if o.type.name == 'Material' and o.peek_name() == mname), None)
+                _found[mname] = mat(_Ptr(o)) if o else None
+            except Exception as e: print('runtime mat', mname, e)
+        if _found[mname]: n['mats'] = [_found[mname]] * max(1, len(n.get('mats') or []))
+        break
 json.dump({'nodes': nodes, 'mats': mats}, open(f'{od}/scene.json', 'w'))
 print(out, 'nodes', len(nodes), 'meshes', len(meshes), 'mats', len(mats), 'tex', len(texdone))
 print('with mesh:', len([n for n in nodes if 'mesh' in n]))

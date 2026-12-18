@@ -40,7 +40,7 @@ def path_hashes(nodes, root_index):
     return out
 
 
-def decode(clip, nodes, fps=30, whole=True):
+def decode(clip, nodes, fps=30, whole=True, frame=None):
     """-> (frames, {node index: list of (p, r, s) per frame}); only transform curves that map to nodes"""
     mc = clip.m_MuscleClip; d = mc.m_Clip.data
     sk = _streamed(list(d.m_StreamedClip.data)); ns = d.m_StreamedClip.curveCount
@@ -48,8 +48,11 @@ def decode(clip, nodes, fps=30, whole=True):
     darr = np.array(dense.m_SampleArray, np.float32).reshape(-1, nd) if nd else None
     const = list(d.m_ConstantClip.data)
     start, stop = mc.m_StartTime, mc.m_StopTime
-    nfr = max(1, int(round((stop - start) * fps)) + 1) if whole else 1
+    total = max(1, int(round((stop - start) * fps)) + 1)
+    nfr = total if whole else 1
     times = [start + f / fps for f in range(nfr)]
+    if frame is not None and not whole:  # one chosen frame (timeline scrubbing)
+        times = [start + min(max(0, int(frame)), total - 1) / fps]
 
     def curve(ci, t):
         if ci < ns: return _eval(sk[ci], t) if ci in sk else 0.0
@@ -83,4 +86,4 @@ def decode(clip, nodes, fps=30, whole=True):
                     cx, sx, cy, sy, cz, sz = np.cos(x/2), np.sin(x/2), np.cos(y/2), np.sin(y/2), np.cos(z/2), np.sin(z/2)
                     slot[f][1] = [sx*cy*cz + cx*sy*sz, cx*sy*cz - sx*cy*sz, cx*cy*sz - sx*sy*cz, cx*cy*cz + sx*sy*sz]
         ci += dims
-    return len(times), out, best[0], len(binds), ci
+    return len(times), out, best[0], len(binds), ci, total

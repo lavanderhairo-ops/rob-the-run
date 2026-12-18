@@ -33,8 +33,8 @@ internal sealed record Choice(string? Value, string Label, BitmapSource? Icon = 
 {
     public override string ToString() => Label;
 }
-internal sealed record CharacterJob(string Gender, string[] Parts, string? Gun, string? Anim, bool Whole);
-internal sealed record Prepared(string? Folder, string? Preview, int Meshes, string? Error);
+internal sealed record CharacterJob(string Gender, string[] Parts, string? Gun, string? Anim, bool Whole, int? Frame = null, int? Strip = null);
+internal sealed record Prepared(string? Folder, string? Preview, int Meshes, string? Error, int Frames = 0, string[]? Strip = null, int[]? Indices = null);
 
 internal sealed partial class Library
 {

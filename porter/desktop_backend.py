@@ -1,3 +1,4 @@
+import time
 """Prepare native previews using the same scene packages the Blender add-on reads."""
 import hashlib
 from contextlib import redirect_stdout
@@ -31,7 +32,7 @@ def trs(position, rotation, scale):
     return matrix
 
 
-def pose_world(scene, world, local, meshes):
+def pose_world(scene, world, local, meshes, frame=0):
     """Recover the rest transforms from the bind poses actually used by each mesh."""
     nodes = scene["nodes"]
     by_id = {node["id"]: i for i, node in enumerate(nodes)}
@@ -54,7 +55,7 @@ def pose_world(scene, world, local, meshes):
         basis = np.linalg.solve(parent_bind, rest[i]) if i in rest else local[i]
         bind.append(rest.get(i, parent_bind @ basis))
         if frames := tracks.get(str(i)):
-            position, rotation, scale = frames[0]
+            position, rotation, scale = frames[min(frame, len(frames) - 1)]
             rest_scale = np.linalg.norm(basis[:3, :3], axis=0)
             if np.linalg.det(basis[:3, :3]) < 0:
                 rest_scale[0] *= -1
@@ -97,7 +98,25 @@ def surface(directory, mat):
     return (str(path) if path.is_file() else "").encode("utf-8"), np.clip(tint[:3], 0, 1)
 
 
-def make_preview(directory, target, daylight_skin=False):
+def paint_zones(mat, mesh, faces, name):
+    """Rob Run car paint: split by the vertex-colour zones (see the add-on's car_paint): painted panels get
+    _MainColor, chrome bits _AntichromeColor; tyres, plastics and rims keep the texture."""
+    col = mat.get("col", {})
+    if "vc" not in mesh or "_MainColor" not in col or "_DiskColor" not in col:
+        return [(name, faces)]
+    vc = mesh["vc"][faces].astype(np.float32).mean(axis=1) / 255
+    r, b = vc[:, 0], vc[:, 2]
+    paint = (r >= 0.7) & (r < 0.9) & (b >= 0.5)
+    chrome = (b >= 0.7) & (b < 0.9) & ~paint
+    rest = ~(paint | chrome)
+    out = []
+    if rest.any(): out.append((name, faces[rest]))
+    if paint.any(): out.append((name, faces[paint], col["_MainColor"]))
+    if chrome.any(): out.append((name, faces[chrome], col.get("_AntichromeColor", [0.1, 0.1, 0.1])))
+    return out
+
+
+def make_preview(directory, target, daylight_skin=False, frame=0):
     scene = read_json(directory / "scene.json")
     nodes = scene["nodes"]
     local, world, meshes = [], [], {}
@@ -112,7 +131,7 @@ def make_preview(directory, target, daylight_skin=False):
             with np.load(directory / (node["mesh"] + ".npz"), allow_pickle=False) as archive:
                 meshes[i] = {key: archive[key] for key in archive.files}
     character = scene.get("character")
-    pose, by_id = pose_world(scene, world, local, meshes) if character else (world, {})
+    pose, by_id = pose_world(scene, world, local, meshes, frame) if character else (world, {})
     # Publish only a complete file, even if a preview request is interrupted.
     tmp = target.with_suffix(f".{os.getpid()}.writing")
     count = 0
@@ -147,13 +166,15 @@ def make_preview(directory, target, daylight_skin=False):
                 keep = ((faces >= 0) & (faces < len(vertices))).all(axis=1)
                 faces = faces[keep]
                 if len(faces):
-                    groups.append((name, faces))
+                    groups.extend(paint_zones(scene["mats"].get(name, {}), mesh, faces, name))
             if not groups:
                 continue
             stream.write(struct.pack("<II", len(vertices), len(groups)))
             stream.write(packed.tobytes())
-            for name, faces in groups:
+            for name, faces, *flat in groups:
                 texture, tint = surface(directory, scene["mats"].get(name, {}))
+                if flat:  # a car paint zone: one flat colour
+                    texture, tint = b"", np.clip(flat[0][:3], 0, 1)
                 stream.write(struct.pack("<II3f", faces.size, len(texture), *tint))
                 if daylight_skin:
                     stream.write(struct.pack("<f", .33 if "glass" in name.lower() else 1))
@@ -209,10 +230,11 @@ def prepare(source, cache, action, payload, build_preview=None):
         unique = sum(re.sub(r"[^A-Za-z0-9_.-]+", "_", entry["path"])[-120:] == key
                      for entry in index["items"]) == 1
         legacy = source / "out" / key
-        if unique and (legacy / "scene.json").is_file():
+        paint = "/Vehicles/" in item["path"] or "Cash" in item["path"]  # new export (paint zones / cash material) since 2026-12-19
+        if unique and not paint and (legacy / "scene.json").is_file():
             folder = legacy
         else:
-            fingerprint = hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()[:16]
+            fingerprint = hashlib.sha256((json.dumps(item, sort_keys=True) + ("paint1" if paint else "")).encode()).hexdigest()[:16]
             key = f"{key[:80]}_{fingerprint}"
             folder = out / key
             if not ((folder / ".complete").is_file() and (folder / "scene.json").is_file()):
@@ -265,13 +287,35 @@ def prepare(source, cache, action, payload, build_preview=None):
         raise RuntimeError("The export did not produce a scene. Check the copied Rob Run bundles.")
     if not want_preview:
         return {"folder": str(folder)}
+    if action != "asset" and isinstance(payload, dict) and payload.get("strip"):
+        anim_info = read_json(scene_file).get("anim") or {}
+        total = int(anim_info.get("frames") or 1)
+        count = max(1, min(int(payload["strip"]), total))
+        indices = sorted({round(i * (total - 1) / max(1, count - 1)) for i in range(count)})
+        paths = []
+        cutoff = time.time() - 2 * 3600  # scrub strips are big: keep only recent ones
+        for old in cache.glob("*_f*.rrp"):
+            try:
+                if old.stat().st_mtime < cutoff: old.unlink()
+            except OSError: pass
+        for f in indices:
+            target = cache / f"{folder.name}_f{f}.rrp"
+            if not target.is_file():
+                make_preview(folder, target, daylight_skin=(action == "character-preview"), frame=f)
+            paths.append(str(target))
+        return {"folder": str(folder), "strip": paths, "indices": indices, "frames": total}
     preview = cache / (folder.name + ".rrp")
     if not preview.is_file() or preview.stat().st_mtime < scene_file.stat().st_mtime:
         count = make_preview(folder, preview, daylight_skin=(action == "character-preview"))
     else:
         with preview.open("rb") as stream:
             count = struct.unpack("<4sI", stream.read(8))[1]
-    return {"folder": str(folder), "preview": str(preview), "meshes": count}
+    total = 0
+    try:
+        total = int((read_json(scene_file).get("anim") or {}).get("total") or 0)
+    except (OSError, ValueError, AttributeError):
+        pass
+    return {"folder": str(folder), "preview": str(preview), "meshes": count, "frames": total}
 
 
 def serve_character(source, cache, action):

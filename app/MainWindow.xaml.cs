@@ -44,15 +44,16 @@ public partial class MainWindow : Window
         Rig.SelectedIndex = 0;
         FillParts(false);
         FillHeld();
+        FillClipGroups();
         FillClips();
         binding = false;
         FilterAssets();
         SwitchPage(false);
         Loaded += (_, _) => Search.Focus();
-        Closed += (_, _) => { closed = true; modelRequest.Cancel(); characterRequest.Cancel(); areaRequest.Cancel(); library.Close(); };
+        Closed += (_, _) => { closed = true; stripRequest.Cancel(); vehicleRequest.Cancel(); modelRequest.Cancel(); characterRequest.Cancel(); areaRequest.Cancel(); library.Close(); };
         PreviewKeyDown += (_, e) =>
         {
-            if (e.Key == Key.F && Keyboard.Modifiers == ModifierKeys.Control && !characterVisible && !mapsVisible)
+            if (e.Key == Key.F && Keyboard.Modifiers == ModifierKeys.Control && !characterVisible && !mapsVisible && !vehiclesVisible)
             {
                 Search.Focus();
                 Search.SelectAll();
@@ -89,6 +90,9 @@ public partial class MainWindow : Window
         ClipSearch.Clear();
         FillHeld(false);
         Held.SelectedItem = Held.Items.OfType<Choice>().FirstOrDefault(c => c.Value == job.Gun) ?? Held.Items[0];
+        ClipGroup.SelectedIndex = 0;
+        pendingFrame = job.Frame;
+        shownClip = "\u0000";  // force the timeline to take the restored frame
         FillClips(job.Anim, false);
         FullClip.IsChecked = job.Whole;
         binding = false;
@@ -122,6 +126,7 @@ public partial class MainWindow : Window
     void ShowBrowse(object sender, RoutedEventArgs e) => SwitchPage(0);
     void ShowBuilder(object sender, RoutedEventArgs e) => SwitchPage(1);
     void ShowMaps(object sender, RoutedEventArgs e) => SwitchPage(2);
+    void ShowVehicles(object sender, RoutedEventArgs e) => SwitchPage(3);
 
     void SwitchPage(bool builder) => SwitchPage(builder ? 1 : 0);
 
@@ -132,6 +137,9 @@ public partial class MainWindow : Window
         BrowsePage.Visibility = page == 0 ? Visibility.Visible : Visibility.Collapsed;
         BuilderPage.Visibility = page == 1 ? Visibility.Visible : Visibility.Collapsed;
         MapsPage.Visibility = page == 2 ? Visibility.Visible : Visibility.Collapsed;
+        vehiclesVisible = page == 3;
+        VehiclesPage.Visibility = page == 3 ? Visibility.Visible : Visibility.Collapsed;
+        VehiclesTab.Style = (Style)FindResource(page == 3 ? "Primary" : "Tab");
         BrowseTab.Style = (Style)FindResource(page == 0 ? "Primary" : "Tab");
         BuilderTab.Style = (Style)FindResource(page == 1 ? "Primary" : "Tab");
         MapsTab.Style = (Style)FindResource(page == 2 ? "Primary" : "Tab");
@@ -140,9 +148,11 @@ public partial class MainWindow : Window
             _ = UpdateCharacterAsync();
         if (page == 2)
             _ = OpenMapsAsync();
+        if (page == 3)
+            OpenVehicles();
     }
 
-    void ShowStatus() => Status.Text = mapsVisible ? mapStatus : characterVisible ? characterStatus : browseStatus;
+    void ShowStatus() => Status.Text = vehiclesVisible ? vehicleStatus : mapsVisible ? mapStatus : characterVisible ? characterStatus : browseStatus;
     void BrowseStatus(string text) { browseStatus = text; ShowStatus(); }
     void CharacterStatus(string text) { characterStatus = text; ShowStatus(); }
 
@@ -249,9 +259,9 @@ public partial class MainWindow : Window
         }
     }
 
-    static string? Value(ComboBox box) => (box.SelectedItem as Choice)?.Value;
+    static string? Value(System.Windows.Controls.Primitives.Selector box) => (box.SelectedItem as Choice)?.Value;
 
-    static void Choices(ComboBox box, IEnumerable<Choice> options, string? value)
+    static void Choices(System.Windows.Controls.Primitives.Selector box, IEnumerable<Choice> options, string? value)
     {
         var items = options.ToArray();
         box.ItemsSource = items;
@@ -328,11 +338,17 @@ public partial class MainWindow : Window
         var options = library.Clips.Where(name =>
                 !name.StartsWith(opposite + "_", StringComparison.Ordinal) &&
                 !name.StartsWith("Anim_" + opposite + "_", StringComparison.Ordinal))
-            .Select(name => new Choice(name, Library.Friendly(name)))
-            .Where(item => item.Value == value || Library.Matches(item.Label + " " + item.Value, ClipSearch.Text));
+            .Where(name => name == value || ((ClipGroup.SelectedItem as string ?? AllAnimations) is var g &&
+                (g == AllAnimations || ClipGroupOf(name) == g)))
+            .Select(name => new Choice(name, ClipLabel(name)))
+            .Where(item => item.Value == value || Library.Matches(item.Label + " " + item.Value, ClipSearch.Text))
+            .OrderBy(item => item.Label, StringComparer.CurrentCultureIgnoreCase).AsEnumerable();
         if (Value(Held) != null)
             options = options.Prepend(new Choice(AutoHold, "Match held item"));
         Choices(AnimationChoice, options.Prepend(new Choice(null, "No pose (rest position)")), value);
+        ClipCount.Text = $"{AnimationChoice.Items.Count - 1:N0} animations" + (Value(Held) != null ? " (first: match held item)" : "");
+        if (AnimationChoice.SelectedItem != null)
+            AnimationChoice.ScrollIntoView(AnimationChoice.SelectedItem);
         UpdateClipOptions();
     }
 
@@ -341,6 +357,17 @@ public partial class MainWindow : Window
         FullClip.IsEnabled = Value(AnimationChoice) is string clip && clip != AutoHold;
         if (!FullClip.IsEnabled)
             FullClip.IsChecked = false;
+        if (Value(AnimationChoice) != shownClip)
+        {
+            shownClip = Value(AnimationChoice);
+            settingFrame = true;
+            FrameSlider.Value = pendingFrame ?? 0;
+            FrameSlider.Maximum = Math.Max(FrameSlider.Value, 0);
+            settingFrame = false;
+            pendingFrame = null;
+            clipFrames = 0;
+            ShowFrame();
+        }
     }
 
     void HeldFilterChanged(object sender, TextChangedEventArgs e)
@@ -432,7 +459,116 @@ public partial class MainWindow : Window
     }
 
     CharacterJob Job(bool whole) => new(gender, slots.Values.Select(Value).OfType<string>().ToArray(),
-        Value(Held), Value(AnimationChoice), whole && Value(AnimationChoice) != null);
+        Value(Held), Value(AnimationChoice), whole && Value(AnimationChoice) != null,
+        Value(AnimationChoice) != null && !(whole && Value(AnimationChoice) != null) ? (int)FrameSlider.Value : null);
+
+    // ---- animation groups + timeline ----
+    const string AllAnimations = "All animations";
+    string? shownClip;
+    int? pendingFrame;
+    int clipFrames;
+    bool settingFrame;
+    static readonly (string Group, string[] Words)[] ClipGroups =
+    {
+        ("Guns and throwing", new[] { "Rifle", "Pistol", "Grenade", "Trowing", "Harris500", "M14", "MP7", "P90", "Vector", "SPAS",
+            "ApScalar", "Cb45", "Drm14", "Jp7", "Kl545", "Mc10", "Rc556", "StarH", "Tag12K", "Dp9", "Lmg" }),
+        ("Walking, idle and swimming", new[] { "City", "Jog", "Crouch", "Swim", "Water", "Falling", "Fall", "Roadwalk", "Idle" }),
+        ("Carrying loot and bags", new[] { "Cargo", "Bag" }),
+        ("Cars and helicopters", new[] { "Car", "Buletti", "Helicopter", "RoyalE", "RoyalJ", "Longhorn", "Fukurou" }),
+        ("Fights, arrests and knockdowns", new[] { "Jab", "Cross", "Knock", "Hands", "Arrest", "Death", "Reanimation", "blinding", "Out", "In" }),
+        ("Items, emotes and actions", new[] { "Emotion", "Tattoo", "Item", "MedKit", "Pills", "Use Syringe", "Digging", "Lifting",
+            "Removing", "Equip", "Breaking", "Customize", "Character", "Custom", "Hand" }),
+    };
+    static string ClipWord(string clip) => Regex.Replace(clip, "^(Anim_)?(Man|Woman)_", "").Split('_')[0];
+    static string ClipGroupOf(string clip)
+    {
+        if (clip == AutoHold) return AllAnimations;
+        var word = ClipWord(clip);
+        foreach (var (group, words) in ClipGroups)
+            if (words.Contains(word, StringComparer.OrdinalIgnoreCase)) return group;
+        return "Other";
+    }
+    static string ClipLabel(string clip) => Library.Friendly(Regex.Replace(clip, "^(Anim_)?(Man|Woman)_", ""));
+
+    void FillClipGroups()
+    {
+        ClipGroup.ItemsSource = ClipGroups.Select(g => g.Group).Append("Other").Prepend(AllAnimations).ToArray();
+        ClipGroup.SelectedIndex = 0;
+    }
+
+    void ClipGroupChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (binding)
+            return;
+        binding = true;
+        FillClips();
+        binding = false;
+    }
+
+    void ShowFrame()
+    {
+        bool on = Value(AnimationChoice) is not null;
+        Timeline.IsEnabled = on && clipFrames > 1;
+        FrameText.Text = !on ? "Pick an animation to use the timeline." :
+            clipFrames == 0 ? $"Frame {(int)FrameSlider.Value} · loading length…" :
+            clipFrames == 1 ? "This animation is a single pose." :
+            $"Frame {(int)FrameSlider.Value} of {clipFrames - 1}  ·  {FrameSlider.Value / 30.0:0.00} s" +
+            (FullClip.IsChecked == true ? "  ·  Blender gets the whole clip" : "  ·  Blender gets this frame");
+    }
+
+    readonly CamRequest frameDelay = new();
+    readonly CamRequest stripRequest = new();
+    (int Frame, Model3DGroup Model)[]? strip;
+    string? stripKey;
+
+    async void FrameChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        ShowFrame();
+        if (binding || settingFrame)
+            return;
+        bool live = strip != null && stripKey == StripKey();
+        if (live)  // instant: nearest pre-built frame, then the exact frame once the slider rests
+        {
+            int want = (int)FrameSlider.Value;
+            var near = strip!.MinBy(x => Math.Abs(x.Frame - want));
+            CharacterView.Show(near.Model, true, true);
+        }
+        var token = frameDelay.Replace();
+        try { await Task.Delay(live ? 350 : 90, token); } catch (OperationCanceledException) { return; }
+        _ = UpdateCharacterAsync();
+    }
+
+    string StripKey() => System.Text.Json.JsonSerializer.Serialize(Job(false) with { Frame = null });
+
+    async Task LoadStripAsync()
+    {
+        var key = StripKey();
+        if (key == stripKey || Value(AnimationChoice) == null)
+            return;
+        stripKey = key;
+        strip = null;
+        var cancel = stripRequest.Replace();
+        try
+        {
+            var job = Job(false) with { Frame = null, Whole = true, Strip = 40 };
+            var result = await library.PrepareAsync("character", job, cancel);
+            if (result.Strip == null || result.Indices == null || cancel.IsCancellationRequested) return;
+            var paths = result.Strip; var idx = result.Indices;
+            var models = await Task.Run(() => paths.Select(OrbitView.Read).ToArray(), cancel);
+            if (cancel.IsCancellationRequested || key != StripKey()) return;
+            strip = idx.Zip(models).ToArray();
+            FrameText.Text += "  ·  live scrubbing on";
+        }
+        catch (Exception) when (!closed) { if (stripKey == key) stripKey = null; }
+    }
+
+    void FullClipClicked(object sender, RoutedEventArgs e) => ShowFrame();
+
+    void FrameStep(object sender, RoutedEventArgs e)
+    {
+        int step = int.Parse((string)((Button)sender).Tag);
+        FrameSlider.Value = Math.Clamp(FrameSlider.Value + step, 0, FrameSlider.Maximum);
+    }
 
     async Task UpdateCharacterAsync(bool resetCamera = false)
     {
@@ -443,7 +579,7 @@ public partial class MainWindow : Window
         CharacterRetry.Visibility = Visibility.Collapsed;
         CharacterBanner.Visibility = Visibility.Visible;
         CharacterOverlay.Text = hasCharacter ? "Updating preview…" : "Building character…";
-        CharacterDetail.Text = job.Anim != null ? "Preview shows the opening pose of the selected clip." :
+        CharacterDetail.Text = job.Anim != null ? "Drag the timeline under the animation list to pick a frame." :
             "Changes appear here automatically.";
         CharacterStatus("Building character preview. You can keep choosing parts.");
         try
@@ -459,7 +595,17 @@ public partial class MainWindow : Window
             var tLoad = clock.ElapsedMilliseconds;
             cancel.ThrowIfCancellationRequested();
             currentCharacter = result;
+            if (job.Anim != null && result.Frames > 0)
+            {
+                clipFrames = result.Frames;
+                settingFrame = true;
+                FrameSlider.Maximum = Math.Max(0, clipFrames - 1);
+                settingFrame = false;
+            }
+            ShowFrame();
             CharacterView.Show(geometry, true, hasCharacter && !resetCamera);
+            if (job.Anim != null && clipFrames > 1)
+                _ = Dispatcher.InvokeAsync(() => _ = LoadStripAsync(), System.Windows.Threading.DispatcherPriority.Background);
             await Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.Background);
             Timing($"character: prepare {tPrepare} ms, read {tLoad - tPrepare} ms, draw {clock.ElapsedMilliseconds - tLoad} ms");
             hasCharacter = true;

@@ -74,6 +74,31 @@ public sealed class OrbitView : Grid
             Frame();
     }
 
+    /// <summary>Offscreen picture of a model from the default three-quarter view (vehicle cards).</summary>
+    public static System.Windows.Media.Imaging.BitmapSource Snapshot(Model3DGroup content, int width, int height)
+    {
+        var b = content.Bounds;
+        var c = new Point3D(b.X + b.SizeX / 2, b.Y + b.SizeY / 2, b.Z + b.SizeZ / 2);
+        double s = Math.Max(0.001, Math.Max(b.SizeY, Math.Max(b.SizeX, b.SizeZ)));
+        double yaw = 0.62, pitch = 0.27;
+        var n = new Vector3D(Math.Sin(yaw) * Math.Cos(pitch), Math.Sin(pitch), Math.Cos(yaw) * Math.Cos(pitch));
+        var cam = new OrthographicCamera(c + n * (s * 5), -n, new Vector3D(0, 1, 0), s * 1.12)
+            { NearPlaneDistance = s * 0.005, FarPlaneDistance = s * 32 };
+        var vp = new Viewport3D { Camera = cam, Width = width, Height = height };
+        vp.Children.Add(new ModelVisual3D { Content = new Model3DGroup { Children = {
+            new AmbientLight(Color.FromRgb(153, 153, 153)),
+            new DirectionalLight(Color.FromRgb(197, 194, 187), new Vector3D(-0.4, -0.75, -0.55)),
+            new DirectionalLight(Color.FromRgb(99, 125, 141), new Vector3D(0.7, -0.25, 0.6)) } } });
+        vp.Children.Add(new ModelVisual3D { Content = content });
+        vp.Measure(new Size(width, height));
+        vp.Arrange(new Rect(0, 0, width, height));
+        vp.UpdateLayout();
+        var bmp = new System.Windows.Media.Imaging.RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+        bmp.Render(vp);
+        bmp.Freeze();
+        return bmp;
+    }
+
     public void Frame()
     {
         yaw = character ? 0.19 : 0.52;

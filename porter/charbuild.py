@@ -439,10 +439,10 @@ def build_character(JOB, assets):
         if '/Grenades/' in gun['path']:
             return [f'{G}_Grenade_Walk_F', f'{G}_Grenade_Start_F']
         return own + [f'{G}_{kind}_Idle_Aiming', f'{G}_{kind}_Idle', f'{G}_Rifle_Idle_Aiming']
-    def clip_frames(name, whole):
+    def clip_frames(name, whole, frame=None):
         o = clips.get(name)
         if o is None: return None
-        return anim.decode(o.read(), nodes, fps=30, whole=whole)
+        return anim.decode(o.read(), nodes, fps=30, whole=whole, frame=frame)
     # weapon grip: the weapon joint's hand-relative offset from the matching hold clip (frame 0)
     if gun:
         r = None
@@ -460,13 +460,13 @@ def build_character(JOB, assets):
             raise ValueError("No automatic hold pose was found. Choose an animation or use the rest position.")
         requested_clip = GRIP
     if requested_clip:
-        r = clip_frames(requested_clip, bool(JOB.get('whole')))
+        r = clip_frames(requested_clip, bool(JOB.get('whole')), JOB.get('frame'))
         if not r or not r[1]:
             raise ValueError(f"The clip '{requested_clip}' has no usable tracks for this character.")
         nf, tracks = r[0], r[1]
         if gun:  # keep the grip fixed: the clip may animate the weapon joint differently per weapon
             tracks.pop(next((i for i, n in enumerate(nodes) if n['name'] == 'Weapone1_jnt'), None), None)
-        A = {'grip': GRIP, 'fps': 30, 'frames': nf, 'name': requested_clip, 'tracks': {str(k): v for k, v in tracks.items()}}
+        A = {'grip': GRIP, 'fps': 30, 'frames': nf, 'total': r[5], 'frame': JOB.get('frame') or 0, 'name': requested_clip, 'tracks': {str(k): v for k, v in tracks.items()}}
         print('anim', requested_clip, nf, 'frames', len(tracks), 'tracks', flush=True)
 
     with open(os.path.join(od, 'scene.json'), 'w', encoding='utf-8') as output:

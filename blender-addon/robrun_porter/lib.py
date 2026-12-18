@@ -18,6 +18,53 @@ def load_img(d, f):
     p = os.path.join(d, f)
     return bpy.data.images.load(p, check_existing=True) if os.path.exists(p) else None
 
+def srgb_lin(c):
+    return [(x / 12.92 if x <= 0.04045 else ((x + 0.055) / 1.055) ** 2.4) for x in c[:3]] + [1.0]
+
+def car_paint(d, md, m):
+    # Zones from the mesh vertex colours (FACT, measured on RoyalJ): R~0.8 = painted panels, R=1 = unpainted parts
+    # (tyres, plastics: base texture), B=0 = rims (DiskColor), B~0.8 = chrome bits (AntichromeColor), A = baked
+    # occlusion. Prints / decals are not applied.
+    nt = m.node_tree; bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'); L = nt.links.new
+    col, t = md['col'], md['tex']
+    vc = nt.nodes.new('ShaderNodeAttribute'); vc.attribute_name = 'VC'; vc.location = (-1500, 0)
+    sp = nt.nodes.new('ShaderNodeSeparateColor'); sp.location = (-1300, 0); L(vc.outputs['Color'], sp.inputs['Color'])
+    def band(chan, lo, hi, y):  # 1 inside [lo, hi), else 0
+        r = nt.nodes.new('ShaderNodeValToRGB'); r.location = (-1100, y); e = r.color_ramp; e.interpolation = 'CONSTANT'
+        e.elements[0].position = 0.0; e.elements[0].color = (0, 0, 0, 1)
+        e.elements[1].position = lo; e.elements[1].color = (1, 1, 1, 1)
+        e.elements.new(hi).color = (0, 0, 0, 1)
+        L(chan, r.inputs['Fac']); return r.outputs['Color']
+    def mix(a, b, fac, x, mode='MIX'):
+        n = nt.nodes.new('ShaderNodeMix'); n.data_type = 'RGBA'; n.blend_type = mode; n.location = (x, 200)
+        if isinstance(fac, float): n.inputs['Factor'].default_value = fac
+        else: L(fac, n.inputs['Factor'])
+        for i, v in ((6, a), (7, b)):
+            if isinstance(v, list): n.inputs[i].default_value = v
+            else: L(v, n.inputs[i])
+        return n.outputs[2]
+    base = t.get('_BaseMap'); im = load_img(d, base) if base else None
+    tex = [0.05, 0.05, 0.05, 1.0]
+    if im:
+        tx = nt.nodes.new('ShaderNodeTexImage'); tx.image = im; tx.location = (-1100, 500); tex = tx.outputs['Color']
+    paint = band(sp.outputs[0], 0.7, 0.9, 0)
+    chrome = band(sp.outputs[2], 0.7, 0.9, -250)
+    rim_r = nt.nodes.new('ShaderNodeMath'); rim_r.operation = 'LESS_THAN'; rim_r.inputs[1].default_value = 0.5
+    rim_r.location = (-1100, -500); L(sp.outputs[2], rim_r.inputs[0])
+    c = mix(tex, srgb_lin(col['_MainColor']), paint, -800)
+    c = mix(c, srgb_lin(col.get('_AntichromeColor', [0.1] * 3)), chrome, -600)
+    disk = srgb_lin(col['_DiskColor'])
+    if im:  # rims: texture detail tinted by the rim colour
+        disk = mix(tex, [min(1.0, x * 2.5) for x in disk[:3]] + [1.0], 1.0, -800, 'MULTIPLY')
+    c = mix(c, disk, rim_r.outputs[0], -400)
+    c = mix(c, vc.outputs['Alpha'], 0.6, -200, 'MULTIPLY')
+    L(c, bsdf.inputs['Base Color'])
+    rough = nt.nodes.new('ShaderNodeMath'); rough.operation = 'MULTIPLY_ADD'; rough.location = (-400, -300)
+    L(paint, rough.inputs[0]); rough.inputs[1].default_value = -0.4; rough.inputs[2].default_value = 0.65
+    L(rough.outputs[0], bsdf.inputs['Roughness'])
+    if 'Coat Weight' in bsdf.inputs: L(paint, bsdf.inputs['Coat Weight'])
+    return m
+
 def make_mat(d, md, tag):
     name = f'{tag}_{md["name"]}'
     if name in bpy.data.materials: return bpy.data.materials[name]
@@ -26,6 +73,8 @@ def make_mat(d, md, tag):
     t = md['tex']
     base = t.get('_BaseMap') or t.get('_MainTex') or t.get('_BaseColorMap')
     col = md.get('col', {})
+    if '_MainColor' in col and '_DiskColor' in col:  # Rob Run car paint (skin = these colours)
+        return car_paint(d, md, m)
     if base and '_HairColorR' in col and (im := load_img(d, base)):  # hair cards: grey strands tinted by hair colour
         n = nt.nodes.new('ShaderNodeTexImage'); n.image = im; n.location = (-800, 300)
         bw_ = nt.nodes.new('ShaderNodeRGBToBW'); bw_.location = (-550, 350)
@@ -107,6 +156,9 @@ def build(d, tag):
             li = np.zeros(len(me.loops), int); me.loops.foreach_get('vertex_index', li)
             u = uv[li].copy(); u[:, 1] = u[:, 1]  # unity uv origin bottom-left like blender
             lay.data.foreach_set('uv', u.ravel())
+        if 'vc' in A.files:  # vehicle paint zones (raw values, no colour management)
+            ca = me.color_attributes.new('VC', 'FLOAT_COLOR', 'POINT')
+            ca.data.foreach_set('color', (A['vc'].astype(np.float32) / 255).ravel())
         me.polygons.foreach_set('material_index', fmat)
         if 'n' in A.files:
             nn = A['n'].astype(np.float64) @ C3.T
@@ -214,7 +266,7 @@ def rig(info, tag):
             cs.vertex_group = 'RR smooth'
         # game meshes are low-poly: bent joints and the neck show flat triangles
         if not any(k in ob.name.lower() for k in ('brow', 'beard', 'lash', 'hair')):  # cards stay as they are
-            sd = ob.modifiers.new('RR subdiv', 'SUBSURF'); sd.levels = 1; sd.render_levels = 2
+            sd = ob.modifiers.new('RR subdiv', 'SUBSURF'); sd.levels = 0; sd.render_levels = 2  # viewport 1 cost ~40 ms per move
             sd.uv_smooth = 'PRESERVE_BOUNDARIES'
     # rigid parts (hair, masks, gun): follow the nearest bone above them
     for ob, k in info.get('attach', []):
@@ -227,6 +279,7 @@ def rig(info, tag):
         ob.matrix_world = mw
     unify_skin([ob for ob, *_ in sk])
     polish_skin([ob for ob, *_ in sk], [ob for ob, _ in info.get('attach', [])])
+    tidy_bones(ao)
     # the game turns the forearm twist bones with the hand; do the same here
     for side in 'RL':
         tw, hand = f'{side}_armTwist_jnt', f'{side}_arm_3_jnt'
@@ -246,7 +299,8 @@ def animate(info, ao, A):
     idx = {nodes[k]['name']: k for k in bw}
     bones = [b for b in ao.data.bones]  # parents come before children
     sc = bpy.context.scene
-    sc.render.fps = A['fps']; sc.frame_start = 1; sc.frame_end = A['frames']
+    if A['frames'] > 1:  # a single chosen frame leaves the scene's range alone
+        sc.render.fps = A['fps']; sc.frame_start = 1; sc.frame_end = A['frames']
     ao.animation_data_create()
     act = bpy.data.actions.new(A['name']); ao.animation_data.action = act
     rest_local = {}
@@ -407,3 +461,78 @@ def polish_skin(meshes, rigid=()):
         for m in ob.data.materials:
             b = m and m.use_nodes and next((n for n in m.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'), None)
             if b: b.inputs['Coat Weight'].default_value = 0.17; b.inputs['Coat Roughness'].default_value = 0.30
+
+
+FACE_GROUPS = (  # (name words, bone colour set, group)
+    (('eyebrow', 'forehead'), 'THEME09', 'Brows'),
+    (('eye',), 'THEME04', 'Eyes'),
+    (('lips', 'tongue', 'jaw'), 'THEME01', 'Mouth'),
+    (('nose', 'cheek'), 'THEME03', 'Cheeks and nose'),
+)
+
+
+def _dot_shape():
+    """Small sphere used as the face bones' shape: game bones all have the same length and overlap."""
+    ob = bpy.data.objects.get('RR_bone_dot')
+    if ob is None:
+        import bmesh
+        me = bpy.data.meshes.new('RR_bone_dot'); bm = bmesh.new()
+        bmesh.ops.create_icosphere(bm, subdivisions=1, radius=1.0); bm.to_mesh(me); bm.free()
+        ob = bpy.data.objects.new('RR_bone_dot', me)
+    return ob
+
+
+def tidy_bones(ao):
+    """Readable rig: bone collections (Body, Fingers, Face groups, Gear), colours, and dots for face bones."""
+    arm = ao.data
+    def coll(name):
+        return arm.collections.get(name) or arm.collections.new(name)
+    dot = _dot_shape()
+    head = next((b for b in arm.bones if b.name.lower().startswith('m_head_1')), None)
+    face = set()
+    if head:
+        face = {b.name for b in head.children_recursive}
+    root = next((b for b in arm.bones if b.parent is None), None)  # Player_<rig>: moves the whole character
+    for b in arm.bones:  # rerunnable: clear old assignments first
+        for c in list(b.collections): c.unassign(b)
+    for b in arm.bones:
+        low = b.name.lower(); pb = ao.pose.bones[b.name]
+        # bones nobody poses by hand: extra roots, auto twist, gear sockets, tongue, end bones
+        if b != root and (b.parent is None or b.parent == root or low == 'mainrigbody' or 'twist' in low
+                              or 'tongue' in low or low.startswith('m_head_2') or 'placeholder' in low
+                              or any(w in low for w in ('weapon', 'magazine', 'bag'))):
+            coll('Extras').assign(b); b.color.palette = 'THEME10'
+            continue
+        if b == root:
+            coll('Body').assign(b); pb.custom_shape = _ring_shape(); pb.custom_shape_scale_xyz = (8, 8, 8)
+            b.color.palette = 'THEME02'; continue
+        if b.name in face:
+            group, theme = 'Face', 'THEME01'
+            for words, th, g in FACE_GROUPS:
+                if any(w in low for w in words): group, theme = 'Face: ' + g, th; break
+            coll(group).assign(b)
+            b.color.palette = theme; pb.color.palette = theme
+            pb.custom_shape = dot; pb.custom_shape_scale_xyz = (0.12, 0.12, 0.12)
+            pb.use_custom_shape_bone_size = True
+            if 'jaw' in low:  # the jaw opens the mouth with the teeth: make it stand out from the lip dots
+                b.color.palette = pb.color.palette = 'THEME02'; pb.custom_shape_scale_xyz = (0.3, 0.3, 0.3)
+        elif any(w in low for w in ('index', 'middle', 'ring', 'pinky', 'thumb')):
+            coll('Fingers').assign(b); b.color.palette = 'THEME06'
+        else:
+            coll('Body').assign(b)
+    arm.show_bone_colors = True
+    if 'Extras' in arm.collections: arm.collections['Extras'].is_visible = False
+    for c in list(arm.collections):
+        if not c.bones: arm.collections.remove(c)
+
+
+def _ring_shape():
+    ob = bpy.data.objects.get('RR_bone_ring')
+    if ob is None:
+        import bmesh, math
+        me = bpy.data.meshes.new('RR_bone_ring'); bm = bmesh.new()
+        vs = [bm.verts.new((math.cos(a * math.tau / 32), math.sin(a * math.tau / 32), 0)) for a in range(32)]
+        for i in range(32): bm.edges.new((vs[i], vs[(i + 1) % 32]))
+        bm.to_mesh(me); bm.free()
+        ob = bpy.data.objects.new('RR_bone_ring', me)
+    return ob

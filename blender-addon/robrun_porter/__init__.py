@@ -1,4 +1,4 @@
-bl_info = {"name": "Rob The Run", "author": "Ilm", "version": (0, 3, 1), "blender": (4, 2, 0),
+bl_info = {"name": "Rob The Run", "author": "Ilm", "version": (0, 4, 0), "blender": (4, 2, 0),
            "location": "3D View > Sidebar > Rob Run",
            "category": "Import-Export", "description": "Receives Rob Run models and characters from the Rob The Run app"}
 
@@ -85,6 +85,9 @@ def _tick():
                 info = lib.build(d, tag + '_edit')
                 _replace_parts(old, info, tag + '_edit')
                 ao = old
+                A = json.load(open(os.path.join(d, 'scene.json'))).get('anim')
+                if A and info.get('bw'):  # the pose / clip chosen in the app replaces the old one
+                    lib.animate(info, ao, A)
             else:
                 info = lib.build(d, tag)
                 ao = None
