@@ -292,7 +292,7 @@ def prepare(source, cache, action, payload, build_preview=None):
         total = int(anim_info.get("frames") or 1)
         count = max(1, min(int(payload["strip"]), total))
         indices = sorted({round(i * (total - 1) / max(1, count - 1)) for i in range(count)})
-        paths = []
+        strip_files = []
         cutoff = time.time() - 2 * 3600  # scrub strips are big: keep only recent ones
         for old in cache.glob("*_f*.rrp"):
             try:
@@ -302,8 +302,8 @@ def prepare(source, cache, action, payload, build_preview=None):
             target = cache / f"{folder.name}_f{f}.rrp"
             if not target.is_file():
                 make_preview(folder, target, daylight_skin=(action == "character-preview"), frame=f)
-            paths.append(str(target))
-        return {"folder": str(folder), "strip": paths, "indices": indices, "frames": total}
+            strip_files.append(str(target))
+        return {"folder": str(folder), "strip": strip_files, "indices": indices, "frames": total}
     preview = cache / (folder.name + ".rrp")
     if not preview.is_file() or preview.stat().st_mtime < scene_file.stat().st_mtime:
         count = make_preview(folder, preview, daylight_skin=(action == "character-preview"))
