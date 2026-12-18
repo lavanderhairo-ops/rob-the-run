@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.IO;
 using System.Text.RegularExpressions;
 using System.Windows;
@@ -31,6 +31,7 @@ public partial class MainWindow : Window
         this.library = library;
         InitializeComponent();
         DarkTitleBar.Apply(this);
+        Loaded += (_, _) => _ = library.WarmUpAsync();
         slots = new()
         {
             ["body"] = Body, ["head"] = Head, ["hair"] = Hair, ["beard"] = Beard,
@@ -176,7 +177,9 @@ public partial class MainWindow : Window
         try
         {
             await Task.Delay(140, cancel);
+            var clock = System.Diagnostics.Stopwatch.StartNew();
             var result = await library.PrepareAsync("asset", asset.Id, cancel);
+            var tPrepare = clock.ElapsedMilliseconds;
             cancel.ThrowIfCancellationRequested();
             if (result.Meshes == 0 || result.Preview == null)
             {
@@ -185,9 +188,12 @@ public partial class MainWindow : Window
                 return;
             }
             var geometry = await LoadModelAsync(result.Preview);
+            var tLoad = clock.ElapsedMilliseconds;
             cancel.ThrowIfCancellationRequested();
             currentAsset = result;
             AssetView.Show(geometry, false);
+            await Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.Background);
+            Timing($"model {asset.Name}: prepare {tPrepare} ms, read {tLoad - tPrepare} ms, draw {clock.ElapsedMilliseconds - tLoad} ms");
             AssetOverlay.Visibility = Visibility.Collapsed;
             AssetFrame.IsEnabled = AssetFolder.IsEnabled = true;
             AssetSend.IsEnabled = !sendingAsset;
@@ -402,14 +408,19 @@ public partial class MainWindow : Window
         try
         {
             await Task.Delay(150, cancel);
+            var clock = System.Diagnostics.Stopwatch.StartNew();
             var result = await library.PrepareAsync("character", job, cancel);
+            var tPrepare = clock.ElapsedMilliseconds;
             cancel.ThrowIfCancellationRequested();
             if (result.Meshes == 0 || result.Preview == null)
                 throw new IOException("This combination has no visible mesh.");
             var geometry = await LoadModelAsync(result.Preview);
+            var tLoad = clock.ElapsedMilliseconds;
             cancel.ThrowIfCancellationRequested();
             currentCharacter = result;
             CharacterView.Show(geometry, true, hasCharacter && !resetCamera);
+            await Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.Background);
+            Timing($"character: prepare {tPrepare} ms, read {tLoad - tPrepare} ms, draw {clock.ElapsedMilliseconds - tLoad} ms");
             hasCharacter = true;
             CharacterBanner.Visibility = Visibility.Collapsed;
             CharacterFrame.IsEnabled = CharacterFront.IsEnabled = true;
@@ -425,6 +436,12 @@ public partial class MainWindow : Window
             CharacterRetry.Visibility = Visibility.Visible;
             CharacterStatus("Check the selected parts or retry the preview.");
         }
+    }
+
+    void Timing(string line)
+    {
+        try { File.AppendAllText(Path.Combine(library.CacheFolder, "timing.log"), $"{DateTime.Now:HH:mm:ss} {line}\n"); }
+        catch (IOException) { }
     }
 
     static string ErrorMessage(Exception error) => error is OperationCanceledException

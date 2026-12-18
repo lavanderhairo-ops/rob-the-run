@@ -286,8 +286,16 @@ def serve_character(source, cache, action):
             build_character(job, assets)
 
     for line in sys.stdin:
+        if not line.strip():
+            continue
         try:
-            result = prepare(source, cache, action, json.loads(line), build)
+            job = json.loads(line)
+            if isinstance(job, dict) and job.get("warm"):
+                if not assets.bundles:
+                    assets.load({PLAYER_BUNDLE} if assets.cab_map else set(assets.deps[PLAYER_BUNDLE]))
+                print("{}", flush=True)
+                continue
+            result = prepare(source, cache, action, job, build)
         except Exception as error:
             result = {"error": str(error)}
         print(json.dumps(result, ensure_ascii=True), flush=True)
@@ -310,6 +318,14 @@ if __name__ == "__main__":
                     continue
                 try:
                     request = json.loads(line)
+                    if isinstance(request, dict) and request.get("warm"):
+                        # App start: pay the one-time import and type-table costs before the first click.
+                        sys.path.insert(0, str(Path(__file__).resolve().parent))
+                        import charbuild  # noqa: F401
+                        from UnityPy.helpers import Tpk
+                        Tpk.get_common_strings()
+                        print("{}", flush=True)
+                        continue
                     result = prepare(source, cache, "map" if isinstance(request, dict) else "asset", request)
                 except BaseException as error:
                     result = {"error": str(error) or type(error).__name__}

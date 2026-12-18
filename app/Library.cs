@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Net.Sockets;
@@ -56,6 +56,7 @@ internal sealed partial class Library
     public IReadOnlyList<Asset> HeldItems { get; }
 
     readonly string data;
+    public string CacheFolder => cache;
     static string bundlesFolder = "", dataFolder = "";
 
     public Library(string[] args, PorterPaths paths)
@@ -196,6 +197,29 @@ internal sealed partial class Library
         finally
         {
             worker.Release();
+        }
+    }
+
+    /// <summary>Start both preview workers in the background so the first click doesn’t pay for it.</summary>
+    public async Task WarmUpAsync()
+    {
+        foreach (var mode in new[] { "serve-asset", "serve-character-fit" })
+        {
+            try
+            {
+                await worker.WaitAsync(closing.Token);
+                try
+                {
+                    python ??= await LocatePythonAsync(source, closing.Token);
+                    await ServeAsync(python, mode, "{\"warm\":true}", TimeSpan.FromMinutes(2));
+                }
+                finally
+                {
+                    worker.Release();
+                }
+            }
+            catch (OperationCanceledException) { return; }
+            catch (Exception error) when (error is IOException or InvalidOperationException or TimeoutException) { }
         }
     }
 

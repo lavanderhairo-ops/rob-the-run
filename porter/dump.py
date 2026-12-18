@@ -11,9 +11,10 @@ if lazy_map and files and (target.startswith('MESH:') or target.endswith(('.pref
     # Open only the item's own bundle; dependencies load on demand through the cab map.
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from pathlib import Path
-    from charbuild import PreviewEnvironment
-    env = PreviewEnvironment(Path(files[0]).parent, json.load(open(lazy_map)))
-    env.load_file(sys.argv[4])
+    import charbuild
+    if not hasattr(charbuild, 'CAB_MAP'):
+        charbuild.CAB_MAP = json.load(open(lazy_map))
+    env = charbuild.preview_env(sys.argv[4], charbuild.CAB_MAP)
 else:
     env = UnityPy.load(*files)
 od = f'out/{out}'; os.makedirs(od, exist_ok=True)

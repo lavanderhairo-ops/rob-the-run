@@ -37,6 +37,25 @@ class PreviewEnvironment(UnityPy.Environment):
         return super().find_file(name, is_dependency)
 
 
+# Model previews in a warm worker keep the last few opened bundles (one environment each, so name
+# searches never cross into another bundle). Bounded by the bundles' size on disk.
+from collections import OrderedDict
+PREVIEW_ENVS = OrderedDict()
+PREVIEW_ENV_BYTES = 700 * 1024**2
+
+
+def preview_env(bundle_path, cab_map):
+    env = PREVIEW_ENVS.pop(bundle_path, None)
+    if env is None:
+        env = PreviewEnvironment(Path(bundle_path).parent, cab_map)
+        env.load_file(bundle_path)
+        env.disk_bytes = Path(bundle_path).stat().st_size
+    PREVIEW_ENVS[bundle_path] = env
+    while len(PREVIEW_ENVS) > 1 and sum(e.disk_bytes for e in PREVIEW_ENVS.values()) > PREVIEW_ENV_BYTES:
+        PREVIEW_ENVS.popitem(last=False)
+    return env
+
+
 class CharacterAssets:
     """Keep the bundles used for recent previews open in one worker."""
 
