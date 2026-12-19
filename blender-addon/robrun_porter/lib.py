@@ -109,6 +109,18 @@ def make_mat(d, md, tag):
     col = md.get('col', {})
     if '_MainColor' in col and '_DiskColor' in col:  # Rob Run car paint (skin = these colours)
         return car_paint(d, md, m)
+    shader = md.get('shader') or ''
+    if 'Kefir_Decor_Transparent' in shader:  # window glass: tint + opacity in _Color (FACT: game material)
+        c = col.get('_Color') or col.get('_OpacityColor') or [0.7, 0.75, 0.8, 0.35]
+        bsdf.inputs['Base Color'].default_value = srgb_lin(c)
+        bsdf.inputs['Alpha'].default_value = max(0.15, min(1.0, c[3]))
+        bsdf.inputs['Roughness'].default_value = 0.04; bsdf.inputs['Metallic'].default_value = 0.0
+        return m
+    if 'SkyscraperSurface' in shader:  # fake office facade: solid tinted reflective glass
+        c = col.get('_GlassBaseColor') or [0.38, 0.58, 0.65, 1]
+        bsdf.inputs['Base Color'].default_value = srgb_lin(c)
+        bsdf.inputs['Roughness'].default_value = 0.06; bsdf.inputs['Metallic'].default_value = 0.0
+        return m
     if base and '_HairColorR' in col and (im := load_img(d, base)):  # hair cards: grey strands tinted by hair colour
         n = nt.nodes.new('ShaderNodeTexImage'); n.image = im; n.location = (-800, 300)
         bw_ = nt.nodes.new('ShaderNodeRGBToBW'); bw_.location = (-550, 350)
@@ -121,15 +133,34 @@ def make_mat(d, md, tag):
         nt.links.new(mix.outputs[2], bsdf.inputs['Base Color']); nt.links.new(n.outputs['Alpha'], bsdf.inputs['Alpha'])
         bsdf.inputs['Roughness'].default_value = 0.55; bsdf.inputs['Metallic'].default_value = 0
         return m
+    TINTED = ('Kefir_Solid', 'Kefir_City_Solid_Mask_Blend', 'Kefir_Decor_WindAnimated', 'Kefir_Decor_Seafront',
+              'Kefir_Decor_Decal', 'Kefir_Decor_TrafficLights', 'Kefir_Character_Misc')
+    SEE_THROUGH = ('Kefir_Decor_Bush', 'Kefir_Decor_WindAnimated', 'Tile_GradientPaint', 'Kefir_Decor_Decal', 'Kefir_VFX')
+    if any(k in shader for k in ('Building_Decal_MaskSwitch', 'TransitionBillboard', 'StencilCleaner')):
+        bsdf.inputs['Alpha'].default_value = 0.0  # drawn from data we don't export (masks / screen effects): hide, don't show grey cards
+        return m
+    if 'Kefir_Pools' in shader or 'FallWater' in shader:  # water
+        c = col.get('_WaterTintColor') or col.get('_BaseColor') or [0.3, 0.6, 0.7, 1]
+        bsdf.inputs['Base Color'].default_value = srgb_lin(c); bsdf.inputs['Roughness'].default_value = 0.02
+        bsdf.inputs['Transmission Weight'].default_value = 0.85
+        return m
     if base and (im := load_img(d, base)):
         n = nt.nodes.new('ShaderNodeTexImage'); n.image = im; n.location = (-500, 300)
-        nt.links.new(n.outputs['Color'], bsdf.inputs['Base Color'])
+        tint = col.get('_BaseColor') or (col.get('_Color') if 'Decal' in shader else None)
+        if tint and any(k in shader for k in TINTED) and min(tint[:3]) < 0.99:
+            # FACT: one texture is shared by several colour variants (Plaster_01_WhiteWarm / _Blue / _Mustard): tint = _BaseColor
+            mul = nt.nodes.new('ShaderNodeMix'); mul.data_type = 'RGBA'; mul.blend_type = 'MULTIPLY'; mul.location = (-250, 350)
+            mul.inputs['Factor'].default_value = 1.0; mul.inputs[7].default_value = srgb_lin(tint)
+            nt.links.new(n.outputs['Color'], mul.inputs[6]); nt.links.new(mul.outputs[2], bsdf.inputs['Base Color'])
+        else:
+            nt.links.new(n.outputs['Color'], bsdf.inputs['Base Color'])
         low = md['name'].lower()
-        if any(w in low for w in ('glass', 'brow', 'lash', 'hair', 'beard', 'bristle', 'transparent', 'cutout', 'fur')):
+        if (md.get('cutout') is not None or any(k in shader for k in SEE_THROUGH)
+                or any(w in low for w in ('brow', 'lash', 'hair', 'beard', 'bristle', 'transparent', 'cutout', 'fur'))
+                or (not shader and 'glass' in low)):
             nt.links.new(n.outputs['Alpha'], bsdf.inputs['Alpha'])
-    elif 'col' in md and ('_BaseColor' in md['col'] or '_Color' in md['col']):
-        c = md['col'].get('_BaseColor') or md['col'].get('_Color')
-        bsdf.inputs['Base Color'].default_value = c
+    elif col.get('_BaseColor') or col.get('_Color'):
+        bsdf.inputs['Base Color'].default_value = srgb_lin(col.get('_BaseColor') or col.get('_Color'))
     nrm = t.get('_BumpMap') or t.get('_NormalMap')
     if nrm and (im := load_img(d, nrm)):
         im.colorspace_settings.name = 'Non-Color'
@@ -151,13 +182,36 @@ def make_mat(d, md, tag):
         nt.links.new(n.outputs['Color'], sp.inputs['Color'])
         nt.links.new(sp.outputs[0], bsdf.inputs['Metallic'])
         smooth = sp.outputs[2] if '_MAS' in msk else sp.outputs[1]  # _MSA = metal/smooth/AO, _MAS = metal/AO/smooth
-        nt.links.new(smooth, inv.inputs[1]); nt.links.new(inv.outputs[0], bsdf.inputs['Roughness'])
-    if 'glass' in md['name'].lower():
+        nt.links.new(smooth, inv.inputs[1])
+        if '_SSSMap' in t or '_Skin' in msk:  # skin + eyes: game uses a matcap glint, not real mirror reflections
+            inv.use_clamp = True; mr = nt.nodes.new('ShaderNodeMapRange'); mr.location = (-150, 0)
+            mr.inputs['To Min'].default_value = 0.4; nt.links.new(inv.outputs[0], mr.inputs['Value'])
+            nt.links.new(mr.outputs['Result'], bsdf.inputs['Roughness'])
+            for k in ('Specular IOR Level',):
+                if k in bsdf.inputs: bsdf.inputs[k].default_value = 0.3
+        else:
+            nt.links.new(inv.outputs[0], bsdf.inputs['Roughness'])
+    if 'glass' in md['name'].lower() and not shader:  # no shader info (older exports, vehicles): guess by name
         bsdf.inputs['Transmission Weight'].default_value = 1.0; bsdf.inputs['Roughness'].default_value = 0.05
     return m
 
+def _brow_colours(mats):
+    """Brows/lashes are grey cards tinted at run time; the export keeps the white default (= white brows).
+    Give them the equipped hair's colour, or a dark brown when the character has no tinted hair."""
+    keys = ('_HairColorR', '_HairColorG', '_HairColorB', '_HairColorA')
+    def white(c): return all(min(c.get(k, [1, 1, 1])[:3]) > 0.98 for k in keys if k in c)
+    hair = next((m['col'] for m in mats.values() if '_HairColorR' in m.get('col', {}) and not white(m['col'])
+                 and not any(w in m['name'].lower() for w in ('brow', 'lash'))), None)
+    for m in mats.values():
+        c = m.get('col', {})
+        if '_HairColorR' in c and white(c) and any(w in m['name'].lower() for w in ('brow', 'lash')):
+            for k in keys:
+                if k in c: c[k] = list(hair[k]) if hair and k in hair else [0.09, 0.06, 0.045, 1.0]
+
+
 def build(d, tag):
     J = json.load(open(os.path.join(d, 'scene.json')))
+    _brow_colours(J.get('mats', {}))
     nodes = J['nodes']; byid = {n['id']: i for i, n in enumerate(nodes)}
     W = []
     for n in nodes:
@@ -627,6 +681,59 @@ def _sky_controls():
     return g
 
 
+def _sky_position():
+    """Node group 'Rob Run Sky Position': Rotation (degrees) and Horizon Height -> image vector for the sky picture."""
+    import math
+    g = bpy.data.node_groups.get('Rob Run Sky Position')
+    if g: return g
+    g = bpy.data.node_groups.new('Rob Run Sky Position', 'ShaderNodeTree'); I = g.interface
+    s = I.new_socket('Rotation', in_out='INPUT', socket_type='NodeSocketFloat'); s.default_value = 0.0; s.min_value = -360; s.max_value = 360
+    s = I.new_socket('Horizon Height', in_out='INPUT', socket_type='NodeSocketFloat'); s.default_value = 0.0; s.min_value = -1; s.max_value = 1
+    I.new_socket('Vector', in_out='OUTPUT', socket_type='NodeSocketVector')
+    N = g.nodes; L = g.links.new
+    gi = N.new('NodeGroupInput'); gi.location = (-1400, -300); go = N.new('NodeGroupOutput'); go.location = (300, 0)
+    def m(op, a=None, b=None, loc=(0, 0), clamp=False):
+        n = N.new('ShaderNodeMath'); n.operation = op; n.location = loc; n.use_clamp = clamp
+        for i, v in enumerate((a, b)):
+            if v is None: continue
+            if isinstance(v, (int, float)): n.inputs[i].default_value = v
+            else: L(v, n.inputs[i])
+        return n.outputs[0]
+    tc = N.new('ShaderNodeTexCoord'); tc.location = (-1400, 100)
+    sep = N.new('ShaderNodeSeparateXYZ'); sep.location = (-1200, 100); L(tc.outputs['Generated'], sep.inputs[0])
+    az = m('ARCTAN2', sep.outputs['Y'], sep.outputs['X'], (-1000, 200))
+    rot = m('DIVIDE', gi.outputs['Rotation'], 360.0, (-1000, -250))
+    u = m('ADD', m('ADD', m('DIVIDE', az, 2 * math.pi, (-800, 200)), 0.5, (-600, 200)), rot, (-400, 200))
+    el = m('ARCSINE', sep.outputs['Z'], None, (-1000, 0))
+    v = m('SUBTRACT', m('MAXIMUM', m('DIVIDE', el, math.pi / 2, (-800, 0)), 0.002, (-600, 0)), gi.outputs['Horizon Height'], (-400, 0), clamp=True)
+    cmb = N.new('ShaderNodeCombineXYZ'); cmb.location = (-150, 100); L(u, cmb.inputs[0]); L(v, cmb.inputs[1])
+    L(cmb.outputs[0], go.inputs['Vector'])
+    return g
+
+
+def upgrade_sky_world(world):
+    """Swap the old loose SkyRotation / SkyHorizon value boxes for the Sky Position group. Returns True if changed."""
+    nt = world.node_tree; N = nt.nodes
+    img = next((n for n in N if n.type == 'TEX_IMAGE' and n.label.startswith('Rob Run sky')), None)
+    if not img or any(n.type == 'GROUP' and n.node_tree and n.node_tree.name.startswith('Rob Run Sky Position') for n in N):
+        return False
+    old = {n.name: n for n in N}
+    rot = old.get('SkyRotation'); hz = old.get('SkyHorizon')
+    r0 = rot.outputs[0].default_value * 360 if rot else 0.0; h0 = hz.outputs[0].default_value if hz else 0.0
+    # remove everything upstream of the image vector
+    todo = [l.from_node for l in img.inputs[0].links]; dead = set()
+    while todo:
+        n = todo.pop()
+        if n in dead: continue
+        dead.add(n); todo += [l.from_node for i in n.inputs for l in i.links]
+    for n in dead | {x for x in (rot, hz) if x}: N.remove(n)
+    pos = N.new('ShaderNodeGroup'); pos.node_tree = _sky_position(); pos.location = (img.location.x - 300, img.location.y)
+    pos.label = 'ROB RUN SKY POSITION'; pos.width = 220
+    pos.inputs['Rotation'].default_value = r0; pos.inputs['Horizon Height'].default_value = h0
+    nt.links.new(pos.outputs[0], img.inputs[0])
+    return True
+
+
 def build_sky(sky):
     """World with two skies: the game's sky picture for the camera and reflections, a physical sky for lighting.
     Also adds a sun (RR_Sun) if the scene has none. Returns a short report for the panel."""
@@ -646,16 +753,9 @@ def build_sky(sky):
         n = N.new('ShaderNodeValue'); n.name = name; n.label = label; n.outputs[0].default_value = v; n.location = loc
         return n.outputs[0]
     out = N.new('ShaderNodeOutputWorld'); out.location = (1100, 0)
-    # The picture covers the upper half of the sky: map it by direction (azimuth -> u, elevation -> v).
-    tc = N.new('ShaderNodeTexCoord'); tc.location = (-1600, 300)
-    sep = N.new('ShaderNodeSeparateXYZ'); sep.location = (-1400, 300); L(tc.outputs['Generated'], sep.inputs[0])
-    rot = value('SkyRotation', 'Sky Rotation (0-1 = full turn)', 0.0, (-1400, 650))
-    hz = value('SkyHorizon', 'Horizon Height (move clouds up/down)', 0.0, (-1400, 550))
-    az = m('ARCTAN2', sep.outputs['Y'], sep.outputs['X'], (-1200, 450))
-    u = m('ADD', m('ADD', m('DIVIDE', az, 2 * math.pi, (-1000, 450)), 0.5, (-850, 450)), rot, (-700, 450))
-    el = m('ARCSINE', sep.outputs['Z'], None, (-1200, 250))
-    v = m('SUBTRACT', m('MAXIMUM', m('DIVIDE', el, math.pi / 2, (-1000, 250)), 0.002, (-850, 250)), hz, (-700, 250), clamp=True)
-    cmb = N.new('ShaderNodeCombineXYZ'); cmb.location = (-500, 350); L(u, cmb.inputs[0]); L(v, cmb.inputs[1])
+    # The picture covers the upper half of the sky: map it by direction (rotation + horizon in a control group).
+    pos = N.new('ShaderNodeGroup'); pos.node_tree = _sky_position(); pos.location = (-600, 350)
+    pos.label = 'ROB RUN SKY POSITION'; pos.width = 220; cmb = pos
     img = N.new('ShaderNodeTexImage'); img.location = (-300, 350); img.extension = 'REPEAT'
     img.image = bpy.data.images.load(sky['image'], check_existing=True); img.label = 'Rob Run sky: ' + sky['label']
     L(cmb.outputs[0], img.inputs[0])
@@ -684,4 +784,4 @@ def build_sky(sky):
         so.rotation_euler = (math.radians(60), 0, math.radians(230)); made_sun = True
     return (f"Sky '{sky['label']}' set as the world ({w.name}).\n"
             "Adjust it: Shader Editor > World > ROB RUN SKY CONTROLS (colours, clouds, brightness),\n"
-            "Sky Rotation / Horizon Height boxes, Lighting strength for the light." + ("\nAdded a sun: RR_Sun." if made_sun else ""))
+            "ROB RUN SKY POSITION (Rotation in degrees, Horizon Height), Lighting strength for the light." + ("\nAdded a sun: RR_Sun." if made_sun else ""))
