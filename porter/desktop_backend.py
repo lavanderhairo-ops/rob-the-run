@@ -251,11 +251,17 @@ def prepare(source, cache, action, payload, build_preview=None):
             return map_tool.overview(source, cache, payload["overview"])
         if payload.get("list"):
             return map_tool.map_list(source, cache)
+        if payload.get("skies"):
+            import sky_tool
+            return sky_tool.sky_list()
+        if "sky" in payload:
+            import sky_tool
+            return {"folder": str(sky_tool.export(cache, payload["sky"], map_tool.game_signature()))}
         job = {k: payload[k] for k in ("map", "rect", "ground", "props", "clutter")}
         if payload.get("plots"):
             job["plots"] = {str(k): v for k, v in sorted(payload["plots"].items()) if v.get("house") or v.get("fence")}
         job["rect"] = [round(float(v), 1) for v in job["rect"]]
-        fingerprint = hashlib.sha256(json.dumps(job, sort_keys=True).encode()).hexdigest()[:16]
+        fingerprint = hashlib.sha256(json.dumps(dict(job, game=map_tool.game_signature()), sort_keys=True).encode()).hexdigest()[:16]
         folder = out / f"map_{job['map']}_{fingerprint}"
         if not ((folder / ".complete").is_file() and (folder / "scene.json").is_file()):
             with redirect_stdout(sys.stderr):

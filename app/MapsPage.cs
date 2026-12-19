@@ -47,6 +47,11 @@ public partial class MainWindow
                 .Select(m => new MapChoice(m.GetProperty("key").GetString()!, m.GetProperty("label").GetString()!)).ToArray();
             MapPicker.ItemsSource = choices;
             MapPicker.SelectedIndex = 0;
+            var skies = await library.MapInfoAsync(new { skies = true }, CancellationToken.None);
+            SkyPicker.ItemsSource = skies.GetProperty("skies").EnumerateArray()
+                .Select(m => new MapChoice(m.GetProperty("key").GetString()!, m.GetProperty("label").GetString()!)).ToArray();
+            SkyPicker.SelectedIndex = 0;
+            SkySend.IsEnabled = true;
         }
         catch (Exception problem)
         {
@@ -440,6 +445,22 @@ public partial class MainWindow
             AreaRetry.Visibility = Visibility.Visible;
             MapStatus("Area preview failed.");
         }
+    }
+
+    async void SendSky(object sender, RoutedEventArgs e)
+    {
+        if (SkyPicker.SelectedItem is not MapChoice sky)
+            return;
+        SkySend.IsEnabled = false;
+        MapStatus($"Sending the {sky.Label} sky to Blender…");
+        try
+        {
+            var reply = await library.MapInfoAsync(new { sky = sky.Key }, CancellationToken.None);
+            await library.SendAsync(reply.GetProperty("folder").GetString()!, $"Sky_{sky.Key}");
+            MapStatus($"Sent the {sky.Label} sky. In Blender: Shader Editor > World > ROB RUN SKY CONTROLS to adjust it.");
+        }
+        catch (Exception problem) { MapStatus($"Couldn’t send the sky. {ErrorMessage(problem)}"); }
+        finally { SkySend.IsEnabled = true; }
     }
 
     async void SendArea(object sender, RoutedEventArgs e)

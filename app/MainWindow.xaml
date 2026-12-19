@@ -413,6 +413,11 @@
        IsEnabled="False" Click="SendArea"/>
       <Button x:Name="AreaFolder" DockPanel.Dock="Right" Content="Open export" Click="OpenAreaFolder"
        IsEnabled="False" Margin="8,0"/>
+      <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
+       <ComboBox x:Name="SkyPicker" Width="170" DisplayMemberPath="Label" ToolTip="A sky from the game, sent to Blender as the world with sliders for colour, clouds and rotation"/>
+       <Button x:Name="SkySend" Content="Send sky" Click="SendSky" Margin="8,0,8,0" IsEnabled="False"
+        ToolTip="Set this Rob Run sky as the Blender world (camera sees the game sky, a separate sky lights the scene)"/>
+      </StackPanel>
       <Button x:Name="AreaRetry" Content="Retry preview" HorizontalAlignment="Left" Click="RetryArea" Visibility="Collapsed"/>
      </DockPanel>
     </Grid>

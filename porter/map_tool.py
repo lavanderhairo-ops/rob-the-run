@@ -20,9 +20,12 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import paths
 
-INDEX_VERSION = 4
+INDEX_VERSION = 6
 # Unity's built-in meshes live in 'unity default resources', not in the game bundles (path ids are Unity's).
-BUILTIN_MESHES = {10202: "Cube"}
+BUILTIN_MESHES = {10202: "Cube", 10206: "Cylinder", 10207: "Sphere", 10208: "Capsule", 10209: "Plane", 10210: "Quad"}
+# half-sizes (x, y, z) of each built-in mesh, for the area boxes
+BUILTIN_EXTENT = {10202: (.5, .5, .5), 10206: (.5, 1, .5), 10207: (.5, .5, .5), 10208: (.5, 1, .5),
+                  10209: (5, 0, 5), 10210: (.5, .5, 0)}
 CLUTTER_SIZE = 1.2  # metres: anything whose largest side is under this is "small clutter"
 
 MAPS = {
@@ -109,6 +112,55 @@ def mat_key(ptr):
         return None  # built-in default material: plain grey
 
 
+def _tidy(v, n, uv, t, outward=None):
+    """Unity front faces: the plain cross product of (b-a, c-a) points out of the surface. Flip any triangle that doesn't."""
+    v, t = np.array(v, np.float32), np.array(t, np.int32)
+    face = np.cross(v[t[:, 1]] - v[t[:, 0]], v[t[:, 2]] - v[t[:, 0]])
+    want = np.array(n, np.float32)[t].sum(axis=1)
+    t[(face * want).sum(axis=1) < 0] = t[(face * want).sum(axis=1) < 0][:, ::-1]
+    return {"v": v, "n": np.array(n, np.float32), "uv": np.array(uv, np.float32), "t0": t}
+
+
+def builtin_mesh(pid):
+    """Unity's built-in primitives (they live in 'unity default resources', not in the game bundles)."""
+    if pid == 10202:
+        return builtin_cube()
+    if pid in (10209, 10210):  # Plane 10 x 10 facing up, Quad 1 x 1 facing -Z
+        h = 5.0 if pid == 10209 else 0.5
+        corners = [(-h, -h), (h, -h), (h, h), (-h, h)]
+        nrm = (0, 1, 0) if pid == 10209 else (0, 0, -1)
+        v = [(a, 0, b) if pid == 10209 else (a, b, 0) for a, b in corners]
+        return _tidy(v, [nrm] * 4, [(0, 0), (1, 0), (1, 1), (0, 1)], [(0, 1, 2), (0, 2, 3)])
+    # Sphere (r .5), Cylinder (r .5, height 2), Capsule (r .5, height 2): lat/long surfaces
+    rings, segs = (17 if pid == 10208 else 16), 32
+    v, n, uv, t = [], [], [], []
+    for i in range(rings + 1):
+        phi = np.pi * i / rings
+        for j in range(segs + 1):
+            th = 2 * np.pi * j / segs
+            d = np.array([np.sin(phi) * np.cos(th), np.cos(phi), np.sin(phi) * np.sin(th)])
+            if pid == 10207:
+                p, nn = 0.5 * d, d
+            elif pid == 10208:
+                p = 0.5 * d + np.array([0, 0.5 if d[1] >= 0 else -0.5, 0]); nn = d
+            else:  # cylinder: wall only, caps added below
+                y = 1 - 2 * i / rings
+                p, nn = np.array([0.5 * np.cos(th), y, 0.5 * np.sin(th)]), np.array([np.cos(th), 0, np.sin(th)])
+            v.append(p); n.append(nn); uv.append((j / segs, 1 - i / rings))
+    for i in range(rings):
+        for j in range(segs):
+            a = i * (segs + 1) + j
+            t += [(a, a + 1, a + segs + 1), (a + 1, a + segs + 2, a + segs + 1)]
+    if pid == 10206:
+        for y, ny in ((1, 1), (-1, -1)):
+            c = len(v); v.append((0, y, 0)); n.append((0, ny, 0)); uv.append((.5, .5))
+            for j in range(segs + 1):
+                th = 2 * np.pi * j / segs
+                v.append((0.5 * np.cos(th), y, 0.5 * np.sin(th))); n.append((0, ny, 0)); uv.append((.5 + .5 * np.cos(th), .5 + .5 * np.sin(th)))
+            t += [(c, c + 1 + j, c + 2 + j) for j in range(segs)]
+    return _tidy(v, n, uv, t)
+
+
 def builtin_cube():
     f = [((0, 0, 1), (0, 1, 0)), ((0, 0, -1), (0, 1, 0)), ((1, 0, 0), (0, 1, 0)),
          ((-1, 0, 0), (0, 1, 0)), ((0, 1, 0), (0, 0, 1)), ((0, -1, 0), (0, 0, 1))]
@@ -124,8 +176,20 @@ def builtin_cube():
             "uv": np.array(uv, np.float32), "t0": np.array(t, np.int32)}
 
 
-def collect(t, parent, active, nodes, renderers, lod_skip):
-    """Walk a transform tree: nodes with local TRS, enabled mesh renderers, and LOD1+ renderers to skip."""
+# Things we leave out on purpose (as the game does not draw them) and things the add-on cannot build yet.
+# Anything else that fails to export is a PROBLEM and is reported to the user, never dropped silently.
+TEXTURE_KEYS = ("_BaseMap", "_MainTex", "_BaseColorMap", "_BumpMap", "_NormalMap", "_MaskMap",
+                "_BASE_COLOR_MAP", "_BUMP_MAP", "_GlassBaseMap")
+BY_DESIGN = ("hidden object", "disabled renderer", "shadow-only renderer", "blob shadow", "lower LOD copy",
+             "mesh filled in at run time")
+UNSUPPORTED = ("Light", "ParticleSystem", "ReflectionProbe", "Terrain", "SpriteRenderer", "TextMesh")
+
+
+def collect(t, parent, active, nodes, renderers, lod_skip, skipped=None):
+    """Walk a transform tree: nodes with local TRS, enabled mesh renderers, and LOD1+ renderers to skip.
+    `skipped` gets (node, reason, detail) for everything that is left out."""
+    if skipped is None:
+        skipped = []
     go = t.m_GameObject.read()
     me = len(nodes)
     act = active and go.m_IsActive
@@ -135,26 +199,45 @@ def collect(t, parent, active, nodes, renderers, lod_skip):
     if act:
         lod = comp(go, "LODGroup")
         if lod is not None:
-            for level in lod.read().m_LODs[1:]:
+            levels = lod.read().m_LODs
+            # Renderers shared by LOD0 and lower levels are drawn at LOD0: keep them (mark with "keep").
+            for li, level in enumerate(levels):
                 for entry in level.renderers:
                     try:
-                        lod_skip.add(ref_key(entry.renderer))
+                        lod_skip.add(("keep", ref_key(entry.renderer)) if li == 0 else ref_key(entry.renderer))
                     except Exception:
                         pass
-        mr, mf = comp(go, "MeshRenderer"), comp(go, "MeshFilter")
-        if mr is not None and mf is not None:
-            rd = mr.read()
-            mesh = mf.read().m_Mesh
-            if rd.m_Enabled and mesh.m_PathID and rd.m_CastShadows != 3:  # 3 = shadows only, never drawn
-                try:
-                    renderers.append({"node": me, "self": ref_key(mr), "mesh": mesh_key(mesh),
-                                      "mats": [mat_key(m) for m in rd.m_Materials]})
-                except Exception as error:
-                    print("skip renderer", go.m_Name, error, file=sys.stderr)
+        for kind in UNSUPPORTED:
+            if comp(go, kind) is not None:
+                skipped.append((me, "not supported yet: " + kind, go.m_Name))
+    skinned = False
+    mr, mf = comp(go, "MeshRenderer"), comp(go, "MeshFilter")
+    if mr is None or mf is None:
+        mr = comp(go, "SkinnedMeshRenderer")
+        skinned = mr is not None
+    if mr is not None and (mf is not None or skinned):
+        rd = mr.read()
+        mesh = rd.m_Mesh if skinned else mf.read().m_Mesh
+        if not act:
+            skipped.append((me, "hidden object", go.m_Name))
+        elif not rd.m_Enabled:
+            skipped.append((me, "disabled renderer", go.m_Name))
+        elif rd.m_CastShadows == 3:  # 3 = shadows only, never drawn
+            skipped.append((me, "shadow-only renderer", go.m_Name))
+        elif not mesh.m_PathID:
+            skipped.append((me, "mesh filled in at run time", go.m_Name))
+        else:
+            try:
+                renderers.append({"node": me, "self": ref_key(mr), "mesh": mesh_key(mesh), "skinned": skinned,
+                                  "mats": [mat_key(m) for m in rd.m_Materials]})
+            except Exception as error:
+                skipped.append((me, "mesh missing from the game files", go.m_Name))
+                print("skip renderer", go.m_Name, error, file=sys.stderr)
     for c in t.m_Children:
         try:
-            collect(c.read(), me, act, nodes, renderers, lod_skip)
+            collect(c.read(), me, act, nodes, renderers, lod_skip, skipped)
         except Exception as error:
+            skipped.append((me, "child object unreadable", str(error)[:60]))
             print("missing child", error, file=sys.stderr)
 
 
@@ -164,10 +247,10 @@ def build_index(source, key):
     for name in map_bundles(key):
         bundle = env.load_file(str(bundles / name))
         scene_files += [f for f in bundle.files.values() if hasattr(f, "objects")]
-    nodes, renderers, lod_skip = [], [], set()
+    nodes, renderers, lod_skip, skipped = [], [], set(), []
 
     def walk(t, parent, active):
-        collect(t, parent, active, nodes, renderers, lod_skip)
+        collect(t, parent, active, nodes, renderers, lod_skip, skipped)
 
     for f in scene_files:
         for obj in list(f.objects.values()):
@@ -175,6 +258,8 @@ def build_index(source, key):
                 t = obj.read()
                 if not (t.m_Father and t.m_Father.m_PathID):
                     walk(t, -1, True)
+    lod_skip = {k for k in lod_skip if not isinstance(k[0], str) or k[0] != "keep"} - {k[1] for k in lod_skip if k[0] == "keep"}
+    skipped += [(r["node"], "lower LOD copy", nodes[r["node"]]["name"]) for r in renderers if r["self"] in lod_skip]
     renderers = [r for r in renderers if r["self"] not in lod_skip]
 
     def helper(r):  # fake shadow blobs and shadow-only casters are not real geometry
@@ -185,6 +270,7 @@ def build_index(source, key):
             except Exception:
                 pass
         return False
+    skipped += [(r["node"], "blob shadow", nodes[r["node"]]["name"]) for r in renderers if helper(r)]
     renderers = [r for r in renderers if not helper(r)]
 
     world = []
@@ -195,7 +281,7 @@ def build_index(source, key):
     bounds = {}
     for r in renderers:
         if r["mesh"] not in bounds and r["mesh"][0] == "builtin":
-            bounds[r["mesh"]] = (np.zeros(3), np.full(3, 0.5), BUILTIN_MESHES[r["mesh"][1]])
+            bounds[r["mesh"]] = (np.zeros(3), np.array(BUILTIN_EXTENT[r["mesh"][1]], float), BUILTIN_MESHES[r["mesh"][1]])
         elif r["mesh"] not in bounds:
             mesh = env.find_file(r["mesh"][0]).objects[r["mesh"][1]].read()
             c, e = mesh.m_LocalAABB.m_Center, mesh.m_LocalAABB.m_Extent
@@ -223,10 +309,12 @@ def build_index(source, key):
             best[m.group(1)] = max(best.get(m.group(1), 0), int(m.group(2)))
     keep = [not ((m := re.fullmatch(r"(chunk\(\d+,\d+\))_quality_(\d+)", r["mesh_name"]))
                  and int(m.group(2)) < best[m.group(1)]) for r in renderers]
+    skipped += [(r["node"], "lower LOD copy", r["mesh_name"]) for r, k in zip(renderers, keep) if not k]
     renderers = [r for r, k in zip(renderers, keep) if k]
     lo, hi, kind = ([v for v, k in zip(values, keep) if k] for values in (lo, hi, kind))
     index = {"version": INDEX_VERSION, "nodes": nodes, "renderers": renderers,
-             "lo": np.array(lo), "hi": np.array(hi), "kind": np.array(kind, np.int8)}
+             "lo": np.array(lo), "hi": np.array(hi), "kind": np.array(kind, np.int8),
+             "skipped": summarize_skipped(skipped, world)}
     ground = index["kind"] == 0
     if ground.any():
         index["frame"] = [float(index["lo"][ground, 0].min()), float(index["lo"][ground, 2].min()),
@@ -237,6 +325,59 @@ def build_index(source, key):
     return index, env, world
 
 
+def summarize_skipped(skipped, world):
+    """reason -> {"xz": positions, "names": object names (only for problems, kept small)}."""
+    out = {}
+    for node, reason, detail in skipped:
+        e = out.setdefault(reason, {"xz": [], "names": []})
+        e["xz"].append((world[node][0, 3], world[node][2, 3]))
+        if reason not in BY_DESIGN:
+            e["names"].append(detail)
+    return {k: {"xz": np.array(v["xz"], np.float32), "names": v["names"]} for k, v in out.items()}
+
+
+def area_report(index, rect):
+    """Counts of what the game has inside the box but the export leaves out, split into by design / not supported / problems."""
+    x0, z0, x1, z1 = select_rect(rect)
+    report = {"problems": {}, "unsupported": {}, "by_design": {}, "samples": {}}
+    for reason, e in index.get("skipped", {}).items():
+        xz = e["xz"]
+        inside = (xz[:, 0] >= x0) & (xz[:, 0] <= x1) & (xz[:, 1] >= z0) & (xz[:, 1] <= z1)
+        n = int(inside.sum())
+        if not n:
+            continue
+        group = "by_design" if reason in BY_DESIGN else "unsupported" if reason.startswith("not supported") else "problems"
+        report[group][reason] = n
+        if group == "problems":
+            counts = {}
+            for name, ok in zip(e["names"], inside):
+                if ok:
+                    counts[name] = counts.get(name, 0) + 1
+            report["samples"][reason] = sorted(counts.items(), key=lambda kv: -kv[1])[:8]
+    return report
+
+
+def report_text(report, exported):
+    lines = [f"{exported} objects exported."]
+    if report["problems"]:
+        lines.append("MISSING from this export (the game has them, the export could not build them):")
+        for reason, n in report["problems"].items():
+            top = ", ".join(f"{name} x{c}" for name, c in report["samples"].get(reason, []))
+            lines.append(f"  {n} x {reason}: {top}")
+    else:
+        lines.append("Nothing is missing: every drawn object in the box was exported.")
+    if report.get("flat"):
+        lines.append("Look approximated (shader maps not built, shown as flat colour): " + ", ".join(
+            f"{n} x {s}" for s, n in sorted(report["flat"].items(), key=lambda kv: -kv[1])))
+    if report["unsupported"]:
+        lines.append("Not built yet (the add-on has no support): " + ", ".join(
+            f"{n} {r.split(': ', 1)[1]}" for r, n in report["unsupported"].items()))
+    if report["by_design"]:
+        lines.append("Left out on purpose (the game doesn't draw these): " + ", ".join(
+            f"{n} {r}" for r, n in report["by_design"].items()))
+    return "\n".join(lines)
+
+
 HOUSES = {"00": "Trailer", "01": "Small house", "02": "Mansion"}
 FENCES = {"1": "Metal and brick fence", "2": "Concrete fence", "3": "Hedge and plaster fence"}
 PLOT_PREFAB = "Assets/Content/Generated/Plots/{0}/{0}_Runtime.prefab"
@@ -244,7 +385,7 @@ PLOT_PREFAB = "Assets/Content/Generated/Plots/{0}/{0}_Runtime.prefab"
 
 def prefab_tree(source, cache, store, path):
     """Nodes and renderers of one prefab (root at index 0), cached on disk per prefab."""
-    target = cache_dir(cache, "_prefabs") / (safe(path.rsplit("/", 1)[-1]) + f"_v{INDEX_VERSION}.pickle")
+    target = cache_dir(cache, "_prefabs") / (safe(path.rsplit("/", 1)[-1]) + f"_{game_signature()}.pickle")
     if target.is_file():
         with target.open("rb") as f:
             return pickle.load(f)
@@ -281,14 +422,24 @@ def cache_dir(cache, key):
     return d
 
 
+def game_signature():
+    """Changes whenever any game bundle changes, so cached indexes and exports from an older game build are rebuilt."""
+    files = sorted(paths.BUNDLES.glob("*.bundle"))
+    h = hashlib.sha1()
+    for f in files:
+        h.update(f"{f.name}:{f.stat().st_size}".encode())
+    return f"{INDEX_VERSION}-{len(files)}-{h.hexdigest()[:12]}"
+
+
 def load_index(source, cache, key):
     path = cache_dir(cache, key) / "index.pickle"
     if path.is_file():
         with path.open("rb") as f:
             index = pickle.load(f)
-        if index.get("version") == INDEX_VERSION:
+        if index.get("version") == INDEX_VERSION and index.get("signature") == game_signature():
             return index, None
     index, env, _ = build_index(source, key)
+    index["signature"] = game_signature()
     tmp = path.with_suffix(".writing")
     with tmp.open("wb") as f:
         pickle.dump(index, f)
@@ -323,6 +474,12 @@ class MapCache:
         self.root = cache_dir(cache, key)
         self.meshes = self.root / "meshes"
         self.textures = self.root / "textures"
+        stamp = self.root / "game.sig"  # meshes/textures are named by game object ids: drop them when the game changed
+        if not stamp.is_file() or stamp.read_text() != game_signature():
+            import shutil
+            shutil.rmtree(self.meshes, ignore_errors=True)
+            shutil.rmtree(self.textures, ignore_errors=True)
+            stamp.write_text(game_signature())
         self.meshes.mkdir(exist_ok=True)
         self.textures.mkdir(exist_ok=True)
         self.source = source
@@ -355,7 +512,7 @@ class MapCache:
         stem = self.meshes / ref_name(ref, name)
         path = stem.with_suffix(".npz")
         if not path.is_file() and ref[0] == "builtin":
-            np.savez(path, **builtin_cube())
+            np.savez(path, **builtin_mesh(ref[1]))
         elif not path.is_file():
             from UnityPy.helpers.MeshHelper import MeshHandler
             m = lookup(self.env, ref).read()
@@ -400,9 +557,28 @@ class MapCache:
             name = ref_name(ref, m.m_Name)
             d = {"name": m.m_Name, "tex": {}, "col": {}}
             for k, v in m.m_SavedProperties.m_TexEnvs:
-                if k in ("_BaseMap", "_MainTex", "_BaseColorMap", "_BumpMap", "_NormalMap", "_MaskMap"):
+                if k in TEXTURE_KEYS or re.fullmatch(r"_Layer[0-4]BaseMap|_SplatMap", k):
                     if (f := self.texture(v.m_Texture)):
                         d["tex"][k] = f
+            # Shaders that name their maps differently: hand them to the add-on under the usual names.
+            for want, alts in (("_BaseMap", ("_BASE_COLOR_MAP", "_GlassBaseMap")), ("_BumpMap", ("_BUMP_MAP",))):
+                if want not in d["tex"]:
+                    d["tex"][want] = next((d["tex"][a] for a in alts if a in d["tex"]), None) or d["tex"].get(want)
+                    if d["tex"][want] is None:
+                        del d["tex"][want]
+            try:
+                sh = m.m_Shader.deref().read()
+                d["shader"] = getattr(getattr(sh, "m_ParsedForm", None), "m_Name", None) or getattr(sh, "m_Name", "?")
+            except Exception:
+                d["shader"] = "?"
+            d["has_maps"] = sorted(k for k, v in m.m_SavedProperties.m_TexEnvs if v.m_Texture.m_PathID)
+            floats = dict(m.m_SavedProperties.m_Floats)
+            if "_SplatMap" in d["tex"] and "_Layer0BaseMap" in d["tex"]:  # Kefir terrain: 5 ground layers mixed by a splat map
+                world = floats.get("_SplatMapWorldSize", 1600.0)
+                d["terrain"] = {"layers": [d["tex"].get(f"_Layer{i}BaseMap") for i in range(5)],
+                                "tiling": [floats.get(f"_Layer{i}Tiling", 100.0) for i in range(5)],
+                                "splat": d["tex"]["_SplatMap"], "world": world,
+                                "origin": [-world / 2, -world / 2]}  # INFERENCE: splat centred on the world origin (matched against the overview)
             for k, v in m.m_SavedProperties.m_Colors:
                 d["col"][k] = [v.r, v.g, v.b, v.a]
             self.mats[ref] = (name, d)
@@ -663,8 +839,20 @@ def _export(source, cache, job, folder, key, index, store):
                     mats[name_] = dict(d, name=name_)
                 names.append(name_)
             node["mats"] = names
+    report = area_report(index, job["rect"])
+    flat = {}  # objects whose material has texture maps we don't build: they export as flat colour
+    for node in out:
+        for mn in node.get("mats", []):
+            d = mats.get(mn)
+            if d and d.get("has_maps") and not d["tex"].get("_BaseMap") and not d.get("terrain") and not re.search(r"glass|water|decal|light|solid", d["shader"] + d["name"], re.I):
+                flat[d["shader"]] = flat.get(d["shader"], 0) + 1
+    report["flat"] = flat
+    text = report_text(report, len(chosen))
+    (folder / "report.txt").write_text(text, encoding="utf-8")
+    print(text, file=sys.stderr)
     tmp = folder / "scene.json.writing"
-    tmp.write_text(json.dumps({"nodes": out, "mats": mats, "map": key, "rect": job["rect"]}), encoding="utf-8")
+    tmp.write_text(json.dumps({"nodes": out, "mats": mats, "map": key, "rect": job["rect"],
+                               "report": {"text": text, "missing": sum(report["problems"].values())}}), encoding="utf-8")
     tmp.replace(folder / "scene.json")
     return len(chosen)
 

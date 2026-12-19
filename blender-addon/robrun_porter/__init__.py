@@ -1,4 +1,4 @@
-bl_info = {"name": "Rob The Run", "author": "Ilm", "version": (0, 4, 0), "blender": (4, 2, 0),
+bl_info = {"name": "Rob The Run", "author": "Ilm", "version": (0, 5, 0), "blender": (4, 2, 0),
            "location": "3D View > Sidebar > Rob Run",
            "category": "Import-Export", "description": "Receives Rob Run models and characters from the Rob The Run app"}
 
@@ -81,7 +81,10 @@ def _tick():
         try:
             d, tag = job['dir'], 'RR_' + job['name']
             old = bpy.data.objects.get(job.get('replace') or '')
-            if old is not None and old.type == 'ARMATURE':
+            sky = json.load(open(os.path.join(d, 'scene.json'))).get('sky')
+            if sky:
+                info = {'report': lib.build_sky(sky)}; ao = None
+            elif old is not None and old.type == 'ARMATURE':
                 info = lib.build(d, tag + '_edit')
                 _replace_parts(old, info, tag + '_edit')
                 ao = old
@@ -98,7 +101,8 @@ def _tick():
             parts = _job_for(d)
             if ao is not None and parts: ao['rr_job'] = json.dumps(parts)
             STATE['last'] = job['name']; STATE['error'] = ''
-            print('[Rob The Run] imported', tag)
+            STATE['report'] = info.get('report', ''); STATE['missing'] = info.get('missing', 0)
+            print('[Rob The Run] imported', tag); print(STATE['report'])
         except Exception as e:
             STATE['error'] = str(e)[:200]; traceback.print_exc()
         try: _redraw()
@@ -140,6 +144,11 @@ class RRP_PT_panel(bpy.types.Panel):
                   icon='CHECKMARK' if STATE['listening'] else 'ERROR')
         if STATE['last']: col.label(text='Last import: ' + STATE['last'])
         if STATE['error']: col.label(text=STATE['error'], icon='ERROR')
+        if STATE.get('report'):
+            box = col.box()
+            box.label(text='Something is missing from the last import' if STATE.get('missing') else 'Last import: nothing missing',
+                      icon='ERROR' if STATE.get('missing') else 'CHECKMARK')
+            for line in STATE['report'].split('\n')[:12]: box.label(text=line[:90])
         col.separator()
         row = col.row(); row.scale_y = 1.4; row.operator('robrun.edit_character', icon='GREASEPENCIL')
         if _character(context) is None:
