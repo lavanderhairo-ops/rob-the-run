@@ -35,7 +35,7 @@ internal sealed class Skin : System.ComponentModel.INotifyPropertyChanged
 
 public partial class MainWindow
 {
-    static readonly Regex VehicleSkin = new(@"^Assets/Content/Vehicles/(Cars|Helicopters)/([^/]+)/(?:SkinCenter|Decor)_\2_(.+)\.prefab$",
+    static readonly Regex VehicleSkin = new(@"^Assets/Content/Vehicles/(Cars|Helicopters)/([^/]+)/(?:SkinCenter|Decor)_\2(?:_(.+))?\.prefab$",
         RegexOptions.IgnoreCase);
     readonly CamRequest vehicleRequest = new();
     bool vehiclesVisible, sendingVehicle, vehiclesFilled;
@@ -141,6 +141,7 @@ public partial class MainWindow
 
     static string SkinLabel(string id)
     {
+        if (id.Length == 0) return "Skin 1";  // one-skin vehicles (LonghornGuard, LonghornOutrider) have no suffix
         var words = Library.Friendly(id.Replace('_', ' '));
         return Regex.IsMatch(words, @"^\d+$") ? $"Skin {int.Parse(words)}" : Regex.Replace(words, @"\b0+(\d)", "$1");
     }

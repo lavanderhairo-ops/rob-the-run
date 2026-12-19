@@ -94,6 +94,7 @@ def mesh(p, tf_paths=None):
     arr = {'v': np.array(h.m_Vertices, np.float32).reshape(nv, -1)[:, :3]}
     if h.m_Normals is not None and len(h.m_Normals): arr['n'] = np.array(h.m_Normals, np.float32).reshape(nv, -1)[:, :3]
     if h.m_UV0 is not None and len(h.m_UV0): arr['uv'] = np.array(h.m_UV0, np.float32).reshape(nv, -1)[:, :2]
+    if getattr(h, 'm_UV3', None) is not None and len(h.m_UV3): arr['uv3'] = np.array(h.m_UV3, np.float32).reshape(nv, -1)[:, :2]  # car print (livery) UVs
     if h.m_Colors is not None and len(h.m_Colors):  # vehicle paint zones live in vertex colours
         c = np.array(h.m_Colors, np.float32).reshape(nv, -1)[:, :4]
         arr['vc'] = (c if c.max() > 1.5 else c * 255).clip(0, 255).astype(np.uint8)

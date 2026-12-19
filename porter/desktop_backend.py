@@ -234,7 +234,7 @@ def prepare(source, cache, action, payload, build_preview=None):
         if unique and not paint and (legacy / "scene.json").is_file():
             folder = legacy
         else:
-            fingerprint = hashlib.sha256((json.dumps(item, sort_keys=True) + ("paint1" if paint else "")).encode()).hexdigest()[:16]
+            fingerprint = hashlib.sha256((json.dumps(item, sort_keys=True) + ("paint3" if paint else "")).encode()).hexdigest()[:16]
             key = f"{key[:80]}_{fingerprint}"
             folder = out / key
             if not ((folder / ".complete").is_file() and (folder / "scene.json").is_file()):

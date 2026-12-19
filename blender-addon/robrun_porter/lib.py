@@ -50,7 +50,20 @@ def car_paint(d, md, m):
     rest = [0.2, 0.2, 0.2, 1.0]
     if im:
         tx = nt.nodes.new('ShaderNodeTexImage'); tx.image = im; tx.location = (-1000, 600); rest = tx.outputs['Color']
-    c = mix(rest, srgb_lin(col['_MainColor']), paint, -600)
+    disk = math('MULTIPLY', math('GREATER_THAN', R, 0.9), math('LESS_THAN', B, 0.1))  # rims: (1, 1, 0) zone
+    if not isinstance(rest, list):
+        dk = nt.nodes.new('ShaderNodeMix'); dk.data_type = 'RGBA'; dk.blend_type = 'MULTIPLY'; dk.location = (-800, 600)
+        L(disk, dk.inputs['Factor']); L(rest, dk.inputs[6]); dk.inputs[7].default_value = srgb_lin(col['_DiskColor'])
+        rest = dk.outputs[2]
+    body = srgb_lin(col['_MainColor'])
+    c = mix(rest, body, paint, -600)
+    pim = load_img(d, t['_PrintMap']) if t.get('_PrintMap') else None  # FACT: _UsingPrint material, print laid out on UV3
+    if pim:  # police livery; colours taken as-is from the print (INFERENCE: game's print mask not known)
+        uvn = nt.nodes.new('ShaderNodeUVMap'); uvn.uv_map = 'UV3'; uvn.location = (-1600, 900)
+        pt = nt.nodes.new('ShaderNodeTexImage'); pt.image = pim; pt.location = (-1400, 900); L(uvn.outputs[0], pt.inputs[0])
+        G = sp.outputs[1]
+        panel = math('MULTIPLY', math('MULTIPLY', math('GREATER_THAN', R, 0.7), math('GREATER_THAN', G, 0.7)), math('GREATER_THAN', B, 0.7))
+        c = mix(c, pt.outputs['Color'], panel, -500)
     c = mix(c, srgb_lin(col.get('_AntichromeColor', [0.1] * 3)), chrome, -400)
     L(c, bsdf.inputs['Base Color'])
     rough = math('SUBTRACT', 0.6, math('MULTIPLY', paint, 0.35))  # glossy paint, duller rest
@@ -100,8 +113,9 @@ def make_terrain(d, md, m, nt, bsdf):
 
 def make_mat(d, md, tag):
     name = f'{tag}_{md["name"]}'
-    if name in bpy.data.materials: return bpy.data.materials[name]
-    m = bpy.data.materials.new(name); m.use_nodes = True
+    old = bpy.data.materials.get(name)
+    if old and old.get('rr_src') == d: return old  # same export: share it; a newer export gets a fresh material
+    m = bpy.data.materials.new(name); m.use_nodes = True; m['rr_src'] = d
     nt = m.node_tree; bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED')
     if md.get('terrain'): return make_terrain(d, md, m, nt, bsdf)
     t = md['tex']
@@ -251,6 +265,10 @@ def build(d, tag):
             li = np.zeros(len(me.loops), int); me.loops.foreach_get('vertex_index', li)
             u = uv[li].copy(); u[:, 1] = u[:, 1]  # unity uv origin bottom-left like blender
             lay.data.foreach_set('uv', u.ravel())
+        if 'uv3' in A.files:  # car print (livery) UVs: Kefir_Vehicle_Paint reads the print on UV3
+            lay3 = me.uv_layers.new(name='UV3')
+            li3 = np.zeros(len(me.loops), int); me.loops.foreach_get('vertex_index', li3)
+            lay3.data.foreach_set('uv', A['uv3'][li3].ravel())
         if 'vc' in A.files:  # vehicle paint zones (raw values, no colour management)
             ca = me.color_attributes.new('VC', 'FLOAT_COLOR', 'POINT')
             ca.data.foreach_set('color', (A['vc'].astype(np.float32) / 255).ravel())
