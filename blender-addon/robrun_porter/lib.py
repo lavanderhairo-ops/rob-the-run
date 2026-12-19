@@ -127,11 +127,15 @@ def make_mat(d, md, tag):
         mix = nt.nodes.new('ShaderNodeMix'); mix.data_type = 'RGBA'; mix.blend_type = 'MULTIPLY'; mix.location = (-300, 350)
         mix.inputs['Factor'].default_value = 1.0
         hk = [k for k in ('_HairColorR', '_HairColorG', '_HairColorB', '_HairColorA') if k in col]
-        tint = [sum(col[k][c] for k in hk) / len(hk) * 1.6 for c in range(3)] + [1]
+        brow = any(w in md['name'].lower() for w in ('brow', 'lash'))
+        tint = [sum(col[k][c] for k in hk) / len(hk) * (0.4 if brow else 1.6) for c in range(3)] + [1]
         mix.inputs[7].default_value = tint
         nt.links.new(n.outputs['Color'], bw_.inputs[0]); nt.links.new(bw_.outputs[0], mix.inputs[6])
         nt.links.new(mix.outputs[2], bsdf.inputs['Base Color']); nt.links.new(n.outputs['Alpha'], bsdf.inputs['Alpha'])
         bsdf.inputs['Roughness'].default_value = 0.55; bsdf.inputs['Metallic'].default_value = 0
+        if brow:  # brow cards shone white in Blender: matte, little specular
+            bsdf.inputs['Roughness'].default_value = 0.85
+            if 'Specular IOR Level' in bsdf.inputs: bsdf.inputs['Specular IOR Level'].default_value = 0.1
         return m
     TINTED = ('Kefir_Solid', 'Kefir_City_Solid_Mask_Blend', 'Kefir_Decor_WindAnimated', 'Kefir_Decor_Seafront',
               'Kefir_Decor_Decal', 'Kefir_Decor_TrafficLights', 'Kefir_Character_Misc')
