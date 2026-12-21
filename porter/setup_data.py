@@ -6,6 +6,7 @@ Writes into ROBRUN_DATA (see paths.py):
   clips.json   animation clips the character builder can play
   parts.json   character customizer parts            (parts_scan.py)
   wearable-icons.zip  dropdown pictures               (build_wearable_icons.py)
+  clip-icons.zip / held-icons.zip  animation stills and held item pictures (build_clip_icons.py)
   setup.json   which game files the catalogs were built from
 Nothing is copied out of the game folder; bundles are only read.
 Progress lines on stdout: "PROGRESS <done> <total> <text>".
@@ -157,12 +158,16 @@ def main():
     data.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     scan(bundles, data)
-    progress(1, 3, "Finding character parts")
+    progress(1, 5, "Finding character parts")
     run_script("parts_scan.py")
-    progress(2, 3, "Drawing pictures for the character builder")
+    progress(2, 5, "Drawing pictures for the character builder")
     run_script("build_wearable_icons.py", "--out", data / "wearable-icons.zip")
+    progress(3, 5, "Drawing animation pictures")
+    run_script("build_clip_icons.py", "--out", data / "clip-icons.zip")
+    progress(4, 5, "Drawing held item pictures")
+    run_script("build_clip_icons.py", "--held", "--out", data / "held-icons.zip")
     write_json(data / "setup.json", {"version": 3, "game": fingerprint(bundles), "seconds": round(time.time() - t0)})
-    progress(3, 3, "Done")
+    progress(5, 5, "Done")
 
 
 if __name__ == "__main__":

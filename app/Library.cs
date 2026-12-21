@@ -44,7 +44,7 @@ internal sealed partial class Library
     readonly string source;
     readonly string cache;
     readonly string backend;
-    readonly ZipArchive? iconPack;
+    readonly ZipArchive? iconPack, clipPack, heldPack;
     readonly Dictionary<string, BitmapSource?> icons = new();
     readonly Dictionary<(string Action, string Payload), Prepared> prepared = new();
     string? python;
@@ -72,13 +72,9 @@ internal sealed partial class Library
         backend = Path.GetFullPath(Option(args, "--backend") ?? Path.Combine(source, "desktop_backend.py"));
         if (!File.Exists(backend))
             throw new IOException("desktop_backend.py is missing from the porter folder.");
-        var iconPath = Option(args, "--icons") ?? Path.Combine(data, "wearable-icons.zip");
-        if (File.Exists(iconPath))
-        {
-            try { iconPack = ZipFile.OpenRead(iconPath); }
-            catch (InvalidDataException) { }
-            catch (IOException) { }
-        }
+        iconPack = OpenPack(Option(args, "--icons") ?? Path.Combine(data, "wearable-icons.zip"));
+        clipPack = OpenPack(Path.Combine(data, "clip-icons.zip"));
+        heldPack = OpenPack(Path.Combine(data, "held-icons.zip"));
         using var catalog = JsonDocument.Parse(File.ReadAllText(Path.Combine(data, "index.json")));
         var assets = catalog.RootElement.GetProperty("items").Deserialize<Asset[]>(Json)!;
         for (int i = 0; i < assets.Length; i++)
@@ -117,16 +113,34 @@ internal sealed partial class Library
         closing.Cancel();
         StopCharacterPreview();
         iconPack?.Dispose();
+        clipPack?.Dispose();
+        heldPack?.Dispose();
     }
 
-    public BitmapSource? WearableIcon(string? id)
+    static ZipArchive? OpenPack(string path)
     {
-        if (id == null || iconPack == null)
+        if (!File.Exists(path))
             return null;
-        if (icons.TryGetValue(id, out var cached))
+        try { return ZipFile.OpenRead(path); }
+        catch (InvalidDataException) { }
+        catch (IOException) { }
+        return null;
+    }
+
+    public BitmapSource? WearableIcon(string? id) => PackIcon(iconPack, "w:", id);
+    /// <summary>Middle-frame still of an animation clip (clip-icons.zip, build_clip_icons.py).</summary>
+    public BitmapSource? ClipIcon(string? clip) => PackIcon(clipPack, "c:", clip);
+    /// <summary>Picture of a held item, keyed by its asset path (held-icons.zip).</summary>
+    public BitmapSource? HeldIcon(string? path) => PackIcon(heldPack, "h:", path);
+
+    BitmapSource? PackIcon(ZipArchive? pack, string kind, string? id)
+    {
+        if (id == null || pack == null)
+            return null;
+        if (icons.TryGetValue(kind + id, out var cached))
             return cached;
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(id))).ToLowerInvariant();
-        var entry = iconPack.GetEntry(hash[..16] + ".png");
+        var entry = pack.GetEntry(hash[..16] + ".png");
         BitmapSource? image = null;
         if (entry != null)
         {
@@ -143,7 +157,7 @@ internal sealed partial class Library
             catch (IOException) { }
             catch (NotSupportedException) { }
         }
-        icons[id] = image;
+        icons[kind + id] = image;
         return image;
     }
 

@@ -327,7 +327,7 @@ public partial class MainWindow : Window
     {
         string? value = keep ? Value(Held) : null;
         var options = library.HeldItems.Where(item => item.Path == value || Library.Matches(item.SearchText, HeldSearch.Text))
-            .Select(item => new Choice(item.Path, Library.Friendly(item.Name)));
+            .Select(item => new Choice(item.Path, Library.Friendly(item.Name), library.HeldIcon(item.Path)));
         Choices(Held, options.Prepend(new Choice(null, "Empty hands")), value);
     }
 
@@ -340,7 +340,7 @@ public partial class MainWindow : Window
                 !name.StartsWith("Anim_" + opposite + "_", StringComparison.Ordinal))
             .Where(name => name == value || ((ClipGroup.SelectedItem as string ?? AllAnimations) is var g &&
                 (g == AllAnimations || ClipGroupOf(name) == g)))
-            .Select(name => new Choice(name, ClipLabel(name)))
+            .Select(name => new Choice(name, ClipLabel(name), library.ClipIcon(name)))
             .Where(item => item.Value == value || Library.Matches(item.Label + " " + item.Value, ClipSearch.Text))
             .OrderBy(item => item.Label, StringComparer.CurrentCultureIgnoreCase).AsEnumerable();
         if (Value(Held) != null)
