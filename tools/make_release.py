@@ -16,7 +16,7 @@ PORTER = REPO / "porter"
 PYTHON = Path(sys.base_prefix)
 OUT = REPO / "dist" / f"RobTheRun-{VERSION}"
 SCRIPTS = ["desktop_backend.py", "dump.py", "charbuild.py", "anim.py", "equipment_fit.py", "map_tool.py",
-           "paths.py", "layouts.json", "setup_data.py", "parts_scan.py", "build_wearable_icons.py"]
+           "paths.py", "layouts.json", "setup_data.py", "parts_scan.py", "build_wearable_icons.py", "build_clip_icons.py"]
 APP = ["Rob The Run.exe", "Rob The Run.dll", "Rob The Run.deps.json", "Rob The Run.runtimeconfig.json"]
 # UnityPy and what it needs to read meshes and textures. fmod (audio) is left out: its licence forbids
 # redistribution and the porter never reads sound.
@@ -25,7 +25,7 @@ PACKAGES = ["UnityPy", "TypeTreeGeneratorAPI", "numpy", "Pillow", "tpk-ar", "typ
 PY_SKIP = {"Lib/site-packages", "Scripts", "include", "libs", "tcl", "Lib/tkinter", "Lib/idlelib", "Lib/test",
            "Lib/turtledemo", "Doc", "Tools"}
 # Anything that came out of the game must never ship.
-FORBIDDEN = (".bundle", "index.json", "parts.json", "clips.json", "cabmap.json", "wearable-icons.zip", ".rrp", ".npz")
+FORBIDDEN = (".bundle", "index.json", "parts.json", "clips.json", "cabmap.json", "wearable-icons.zip", "clip-icons.zip", "held-icons.zip", ".rrp", ".npz")
 
 
 def copy_python(target):
