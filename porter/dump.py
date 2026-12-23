@@ -3,6 +3,8 @@ usage: py -I dump.py <out_name> <container path or GO name> <name filter regex o
 import UnityPy, glob, json, sys, re, os
 import numpy as np
 from UnityPy.helpers.MeshHelper import MeshHandler
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from charbuild import gun_skin, texture_st
 
 out, target, filt = sys.argv[1], sys.argv[2], sys.argv[3]
 files = sorted({f for g in sys.argv[4:] for f in glob.glob(g)})
@@ -83,6 +85,7 @@ def mat(p):
             if f: d['tex'][k] = f
         for k, v in M.m_SavedProperties.m_Colors:
             d['col'][k] = [v.r, v.g, v.b, v.a]
+        if st := texture_st(M): d['st'] = st
         mats[n] = d
     return n
 def mesh(p, tf_paths=None):
@@ -144,6 +147,12 @@ class _Ptr:
     def __init__(self, o): self.o = o; self.m_PathID = o.path_id
     def read(self): return self.o.read()
 _found = {}
+if any(None in n['mats'] for n in nodes if 'mesh' in n):
+    skin, maps = gun_skin(target, env.objects)
+    if skin:
+        mats[skin] = {'name': skin, 'col': {}, 'tex': {k: f for k, o in maps.items() if (f := tex(_Ptr(o)))}}
+        for n in nodes:
+            if 'mesh' in n: n['mats'] = [x or skin for x in n['mats']]
 for n in nodes:
     if 'mesh' not in n or any(m and mats.get(m, {}).get('tex') for m in n.get('mats') or []): continue
     for rxs, mname, bname in RUNTIME_MATS:

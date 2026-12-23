@@ -289,8 +289,11 @@ def build(ao):
         l1, l2, l3, f1, f2 = (P[g(n)] for n in ('leg_1', 'leg_2', 'leg_3', 'foot_1', 'foot_2'))
         kx = hinge('leg_1', 2, -1)
         d = f1 - l3; d.z = 0; FT = frame(d, d.normalized().cross(UP))  # flat foot: y to the toes, z up
-        sole = pts[g('leg_3')] + pts[g('foot_1')]
-        lo = min(p.z for p in sole); along = [(p - l3).dot(d.normalized()) for p in sole]
+        lo, along = 9.0, []
+        for o in 'LR':  # one sole for both feet: left and right shoes differ by a few mm, and a mirrored foot roll would too
+            o1, o3 = P[f'{o}_foot_1_jnt'], P[f'{o}_leg_3_jnt']; od = o1 - o3; od.z = 0; od.normalize()
+            sole = pts[f'{o}_leg_3_jnt'] + pts[f'{o}_foot_1_jnt']
+            lo = min(lo, min(p.z for p in sole)); along += [(p - o3).dot(od) for p in sole]
         heel = l3 + d.normalized() * (min(along) + .012); heel.z = lo
         tip = l3 + d.normalized() * (max(along) - .015); tip.z = lo
         balls = f1.copy(); balls.z = lo
@@ -606,7 +609,7 @@ def build(ao):
 
     arm.display_type = 'STICK'; arm.show_bone_custom_shapes = True; arm.show_bone_colors = True
     ao.show_in_front = True; bpy.ops.object.mode_set(mode='OBJECT')
-    ao['mirror face'] = False; ao.id_properties_ui('mirror face').update(description='Move a dot on one side of the face and the other side does the same')
+    ao['mirror body'] = False; ao['mirror face'] = False; ao.id_properties_ui('mirror face').update(description='Move a dot on one side of the face and the other side does the same')
     skin = [o for o in meshes if o.parent_type != 'BONE' and any(k in o.name.lower() for k in ('head', 'brow', 'lash', 'beard'))]
     make_tablet(ao, skin, centre)
     bpy.context.view_layer.update()

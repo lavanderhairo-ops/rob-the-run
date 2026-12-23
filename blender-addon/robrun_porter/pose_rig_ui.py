@@ -224,7 +224,7 @@ def set_face(ao, values):
             pb = ao.pose.bones[name]; x0, x1, y0, y1 = pb['rr reach']  # out, in, up, down reach in metres
             u = x * (x0 if x > 0 else x1)
             pb.location = (-u if name.endswith('.R') else u, y * (y0 if y > 0 else y1), 0)
-    if ao.get('mirror face'): seen(ao)  # an expression may be one-sided on purpose
+    if mirrors(ao): seen(ao)  # an expression may be one-sided on purpose
     upd()
 
 
@@ -248,7 +248,8 @@ def set_hand(ao, side, preset):
     upd()
 
 
-# ---------------------------------------------------------------- mirror: move one side of the face, the other side follows
+# ---------------------------------------------------------------- mirror: move one side of the face or body, the other side follows
+QUIET = set()
 SEEN = {}  # rig -> (frame, {control: pose}) as it was after the last update
 
 
@@ -260,8 +261,28 @@ def face_pairs(ao):
         if p.name.startswith('tweak L_') and 'tweak R_' + p.name[8:] in P: yield p, P['tweak R_' + p.name[8:]]
 
 
+LIMBS = (('shoulder', 'elbow', 'hand', 'upper arm fk', 'forearm fk', 'hand fk'),
+         ('foot', 'foot roll', 'knee', 'toes', 'thigh fk', 'shin fk', 'foot fk', 'toes fk'),
+         *(('fingers',) if f is None else (f, f + ' 2', f + ' 3') for f in (None, *FINGERS)))
+
+
+def body_groups(ao):
+    """Controls that go over to the other side together: a whole arm, a whole leg, each finger."""
+    P = ao.pose.bones
+    return [[(P[n + '.L'], P[n + '.R']) for n in g if n + '.L' in P and n + '.R' in P] for g in LIMBS]
+
+
 def snap(ao):
-    return {p.name: p.matrix_basis.copy() for pair in face_pairs(ao) for p in pair}
+    return {p.name: p.matrix_basis.copy() for g in (face_pairs(ao), *body_groups(ao)) for pair in g for p in pair}
+
+
+def mirrors(ao):
+    return bool(ao.get('mirror face') or ao.get('mirror body'))
+
+
+def body_mirror(ao, l, r):
+    """Copy the changed side of an arm, leg or finger. The left hand on the gun is moved by the gun, not by the mirror."""
+    return not (l.name[:-2] in LIMBS[0] and 2 in (ao['hand follows L'], ao['hand follows R']))
 
 
 def seen(ao):
@@ -279,9 +300,16 @@ def mirror_to(ao, src, dst):
         F = Matrix.Diagonal((-1, 1, 1)); T = rest(ao, dst.name).to_3x3().normalized().transposed() @ F @ rest(ao, src.name).to_3x3().normalized()
         loc, R = T @ M.translation, T @ M.to_3x3() @ T.transposed()
     N = R.to_4x4(); N.translation = loc
-    if src.name.startswith('tweak'): dst.matrix_basis = N
-    else: dst.location = loc
-    if bpy.context.scene.tool_settings.use_keyframe_insert_auto: dst.keyframe_insert('location')
+    keys = ('location',)
+    if src.name in FACE_REST: dst.location = loc
+    elif src.name.startswith('tweak'): dst.matrix_basis = N
+    else:
+        dst.location = loc; dst.scale = src.scale
+        if dst.rotation_mode == 'QUATERNION': dst.rotation_quaternion = R.to_quaternion(); keys += ('rotation_quaternion',)
+        elif dst.rotation_mode == 'AXIS_ANGLE': dst.matrix_basis = N; keys += ('rotation_axis_angle',)
+        else: dst.rotation_euler = R.to_euler(dst.rotation_mode); keys += ('rotation_euler',)
+    if bpy.context.scene.tool_settings.use_keyframe_insert_auto:
+        for k in keys: dst.keyframe_insert(k)
 
 
 @bpy.app.handlers.persistent
@@ -290,14 +318,18 @@ def rrpose_mirror(scene, dg=None):
     for u in dg.updates:
         if not isinstance(u.id, bpy.types.Object) or u.id.type != 'ARMATURE': continue
         ao = u.id.original
-        if not ao.get('mirror face'): SEEN.pop(ao.name, None); continue
+        if not mirrors(ao): SEEN.pop(ao.name, None); continue
+        if ao.name in QUIET: continue
         old = SEEN.get(ao.name)
         if old is None or old[0] != scene.frame_current: seen(ao); continue  # switched on just now, or playing an animation
-        hit = False
-        for l, r in face_pairs(ao):
-            ml, mr = not same(l.matrix_basis, old[1][l.name]), not same(r.matrix_basis, old[1][r.name])
-            if ml != mr: mirror_to(ao, *((l, r) if ml else (r, l)))  # both moved: a preset, or both picked by hand
-            hit = hit or ml or mr
+        hit = False; moved = lambda p: p.name not in old[1] or not same(p.matrix_basis, old[1][p.name])
+        for on, groups in (('mirror face', [[x] for x in face_pairs(ao)]), ('mirror body', body_groups(ao))):
+            for g in groups:
+                ml, mr = any(moved(l) for l, _ in g), any(moved(r) for _, r in g)
+                if ml != mr and ao.get(on):  # both moved: a preset, or both picked by hand
+                    for l, r in g:
+                        if on == 'mirror face' or body_mirror(ao, l, r): mirror_to(ao, *((l, r) if ml else (r, l)))
+                hit = hit or ml or mr
         if hit: seen(ao)
 
 
@@ -305,7 +337,7 @@ def rrpose_mirror(scene, dg=None):
 def rrpose_mirror_forget(*_):
     SEEN.clear()  # after undo or loading a file nothing was moved by hand
     for ao in bpy.data.objects:
-        if ao.type == 'ARMATURE' and ao.get('mirror face'): seen(ao)
+        if ao.type == 'ARMATURE' and mirrors(ao): seen(ao)
 
 
 def handlers(on=True):
@@ -319,6 +351,26 @@ def rig_of(context):
     ob = context.object
     while ob is not None and ob.type != 'ARMATURE': ob = ob.parent
     return ob if ob is not None and ob.get('rr pose rig') else None
+
+
+class quiet:
+    """The mirror looks away while a button changes how a limb works: the pose is meant to stay."""
+    def __init__(self, ao): self.ao = ao
+    def __enter__(self): QUIET.add(self.ao.name)
+    def __exit__(self, *_):
+        QUIET.discard(self.ao.name)
+        if mirrors(self.ao): seen(self.ao)
+
+
+def switch(ao, side, arm, to_ik):
+    match_limb(ao, pose_of(ao), side, arm, ik=to_ik, fk=not to_ik)
+    ao[('arm' if arm else 'leg') + ' ik ' + side] = 1.0 if to_ik else 0.0; ao.update_tag(); upd()
+
+
+def follow(ao, side, to):
+    h, e = ao.pose.bones['hand.' + side], ao.pose.bones['elbow.' + side]; H, E = h.matrix.copy(), e.matrix.copy()
+    ao['hand follows ' + side] = to; ao.update_tag(); upd()
+    put(ao, h.name, H); put(ao, e.name, E)
 
 
 class Base:
@@ -352,12 +404,10 @@ class RRPOSE_OT_switch(Base, bpy.types.Operator):
     side: bpy.props.StringProperty(); arm: bpy.props.BoolProperty()
 
     def execute(self, context):
-        ao = rig_of(context); G = pose_of(ao)
-        key = ('arm' if self.arm else 'leg') + ' ik ' + self.side
-        to_ik = ao[key] < .5
-        match_limb(ao, G, self.side, self.arm, ik=to_ik, fk=not to_ik)
-        ao[key] = 1.0 if to_ik else 0.0
-        ao.update_tag(); upd(); return {'FINISHED'}
+        ao = rig_of(context); key = ('arm' if self.arm else 'leg') + ' ik '; to_ik = ao[key + self.side] < .5
+        with quiet(ao):
+            for s in 'LR' if ao.get('mirror body') else self.side: switch(ao, s, self.arm, to_ik)
+        return {'FINISHED'}
 
 
 class RRPOSE_OT_space(Base, bpy.types.Operator):
@@ -365,10 +415,29 @@ class RRPOSE_OT_space(Base, bpy.types.Operator):
     side: bpy.props.StringProperty(); to: bpy.props.IntProperty()
 
     def execute(self, context):
-        ao = rig_of(context); h, e = ao.pose.bones['hand.' + self.side], ao.pose.bones['elbow.' + self.side]
-        H, E = h.matrix.copy(), e.matrix.copy()
-        ao['hand follows ' + self.side] = self.to; ao.update_tag(); upd()
-        put(ao, h.name, H); put(ao, e.name, E); return {'FINISHED'}
+        ao = rig_of(context)
+        with quiet(ao):
+            for s in 'LR' if ao.get('mirror body') and self.to != 2 else self.side: follow(ao, s, self.to)
+        return {'FINISHED'}
+
+
+class RRPOSE_OT_mirror(Base, bpy.types.Operator):
+    bl_idname = 'rrpose.mirror'; bl_label = 'Mirror body'
+    bl_description = 'Move an arm, hand, finger or leg on one side and the other side does the same. The other side changes when you move something'
+
+    def execute(self, context):
+        ao = rig_of(context); on = not ao.get('mirror body')
+        with quiet(ao):
+            if on:  # both sides have to work the same way, or the copy would land somewhere else
+                for arm, k in ((True, 'arm ik '), (False, 'leg ik ')):
+                    if (ao[k + 'L'] > .5) != (ao[k + 'R'] > .5):
+                        switch(ao, 'L' if ao[k + 'L'] < .5 else 'R', arm, True)
+                if 2 not in (ao['hand follows L'], ao['hand follows R']) and ao['hand follows L'] != ao['hand follows R']:
+                    for s in 'LR':
+                        if ao['hand follows ' + s] != 1: follow(ao, s, 1)
+        ao['mirror body'] = on
+        if on: seen(ao)
+        ao.update_tag(); upd(); return {'FINISHED'}
 
 
 class RRPOSE_OT_tablet(Base, bpy.types.Operator):
@@ -404,7 +473,7 @@ class RRPOSE_OT_reset(Base, bpy.types.Operator):
             if self.what == 'selected' and not getattr(p, 'select', p.bone.select if hasattr(p.bone, 'select') else False): continue
             if (self.what == 'face' and not f) or (self.what == 'body' and f): continue
             p.matrix_basis = Matrix()
-        if ao.get('mirror face') and self.what != 'selected': seen(ao)
+        if mirrors(ao) and self.what != 'selected': seen(ao)
         upd(); return {'FINISHED'}
 
 
@@ -428,9 +497,10 @@ class RRPOSE_PT_panel(bpy.types.Panel):
         col.separator(); col.label(text='Face')
         g = col.grid_flow(columns=3, align=True)
         for n in FACES: g.operator('rrpose.face', text=n).name = n
-        if 'mirror face' in ao: col.prop(ao, '["mirror face"]', text='Mirror left and right', toggle=True, icon='MOD_MIRROR')
+        if 'mirror face' in ao: col.prop(ao, '["mirror face"]', text='Mirror face', toggle=True, icon='MOD_MIRROR')
         col.prop(ao, '["eyes follow target"]', text='Eyes follow target', slider=True)
-        col.separator(); col.label(text='Hands')
+        col.separator(); col.operator('rrpose.mirror', text='Mirror body', icon='MOD_MIRROR', depress=bool(ao.get('mirror body')))
+        col.label(text='Hands')
         col.row().prop(context.window_manager, 'rrpose_side', expand=True)
         g = col.grid_flow(columns=3, align=True)
         for n in HANDS: g.operator('rrpose.hand', text=n).name = n
@@ -451,7 +521,7 @@ class RRPOSE_PT_panel(bpy.types.Panel):
         for w in ('selected', 'body', 'face', 'all'): row.operator('rrpose.reset', text=w.capitalize()).what = w
 
 
-CLASSES = (RRPOSE_OT_mode, RRPOSE_OT_tablet, RRPOSE_OT_face, RRPOSE_OT_hand, RRPOSE_OT_switch, RRPOSE_OT_space, RRPOSE_OT_reset, RRPOSE_PT_panel)
+CLASSES = (RRPOSE_OT_mode, RRPOSE_OT_tablet, RRPOSE_OT_face, RRPOSE_OT_hand, RRPOSE_OT_switch, RRPOSE_OT_space, RRPOSE_OT_mirror, RRPOSE_OT_reset, RRPOSE_PT_panel)
 
 
 def register():

@@ -19,8 +19,9 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import paths
+from charbuild import texture_st
 
-INDEX_VERSION = 7
+INDEX_VERSION = 8
 # Unity's built-in meshes live in 'unity default resources', not in the game bundles (path ids are Unity's).
 BUILTIN_MESHES = {10202: "Cube", 10206: "Cylinder", 10207: "Sphere", 10208: "Capsule", 10209: "Plane", 10210: "Quad"}
 # half-sizes (x, y, z) of each built-in mesh, for the area boxes
@@ -584,6 +585,8 @@ class MapCache:
                                 "origin": [-world / 2, -world / 2]}  # INFERENCE: splat centred on the world origin (matched against the overview)
             for k, v in m.m_SavedProperties.m_Colors:
                 d["col"][k] = [v.r, v.g, v.b, v.a]
+            if st := texture_st(m):
+                d["st"] = st
             self.mats[ref] = (name, d)
         return self.mats[ref]
 

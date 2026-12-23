@@ -274,7 +274,7 @@ public partial class MainWindow : Window
             return "Base body (no outfit)";
         var name = Regex.Replace(part.Name, "^[fm]_", "");
         if (part.Slot is "beard" or "hair")
-            name = Regex.Replace(name, "^(hair|beard)_|_head_\\d+$", "");
+            name = Regex.Replace(name, "^(hair|beard)_|_head_\\d+$|_Type\\d+(NoMask)?$", "");
         name = Regex.Replace(Library.Friendly(name), @"\bType\s*0*(\d+)(?=[A-Za-z])", "Type $1 ",
             RegexOptions.IgnoreCase);
         name = Regex.Replace(name, @"\bType\s*0*(\d+)\b", "Type $1", RegexOptions.IgnoreCase);
@@ -297,6 +297,9 @@ public partial class MainWindow : Window
                 (p.Gender == gender || p.Gender == "any") && p.Name != "no_keychain");
             if (slot == "beard")
                 parts = parts.Where(p => p.Name.EndsWith("_head_" + face, StringComparison.Ordinal));
+            if (slot == "hair") // the game keeps four cuts per style for different masks; the exporter picks the right one
+                parts = parts.GroupBy(p => Regex.Replace(p.Name, @"_Type\d+(NoMask)?$", ""))
+                    .Select(style => style.FirstOrDefault(p => p.Name.EndsWith("NoMask", StringComparison.Ordinal)) ?? style.First());
             if (slot == "keychain" && Value(Bag) == null)
                 parts = [];
             var blank = slot switch

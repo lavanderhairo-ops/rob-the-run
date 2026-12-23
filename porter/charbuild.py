@@ -1,6 +1,6 @@
 """Build a Rob Run character (skeleton + chosen parts + optional gun) -> scene.json/npz/png for the Blender add-on.
 usage: py -I charbuild.py <job.json>   job = {gender, parts:[ids], gun: item path or null, out: dir}"""
-import UnityPy, os, json, re, sys, time
+import UnityPy, os, json, re, struct, sys, time
 import hashlib
 import gc
 from pathlib import Path
@@ -54,6 +54,72 @@ def preview_env(bundle_path, cab_map):
     while len(PREVIEW_ENVS) > 1 and sum(e.disk_bytes for e in PREVIEW_ENVS.values()) > PREVIEW_ENV_BYTES:
         PREVIEW_ENVS.popitem(last=False)
     return env
+
+
+def texture_st(M):
+    """Texture scale and offset of a material, for the maps that are not simply laid on once."""
+    out = {}
+    for k, v in M.m_SavedProperties.m_TexEnvs:
+        st = [v.m_Scale.x, v.m_Scale.y, v.m_Offset.x, v.m_Offset.y]
+        if v.m_Texture.m_PathID and st != [1, 1, 0, 0]: out[k] = st
+    return out
+
+
+def gun_skin(path, objects):
+    """Some skin versions of a gun (SkinCenter_X_M1_T2) carry no material: the game puts it on at run time.
+    Its textures are in the gun's own bundle: X_type02_paint01_BaseMap / _MSA / _Normal."""
+    m = re.search(r'/SkinCenter_(\w+?)_M\d+_T(\d+)\.prefab$', path)
+    if not m: return None, {}
+    name = f'{m[1]}_type{int(m[2]):02d}_paint01'
+    want = {(name + '_' + suffix).lower(): key for suffix, key in (('BaseMap', '_BaseMap'), ('MSA', '_MaskMap'), ('Normal', '_BumpMap'))}
+    found = {want[n]: o for o in objects if o.type.name == 'Texture2D' and (n := o.peek_name().lower()) in want}
+    return (name, found) if '_BaseMap' in found else (None, {})
+
+
+class TexturePtr:
+    def __init__(self, o): self.o = o; self.m_PathID = o.path_id
+    def deref(self): return self.o
+    def read(self): return self.o.read()
+
+
+def mask_types(assets):
+    """{mask name: which cut of the hair fits under it}. 0 = as without a mask, 1 = the mask hides all hair, 2-4 = hair Type02-04.
+    Read from the game's customizer list, whose layout is not known: name, id, id, sprite, then the numbers after the clip name."""
+    if getattr(assets, 'mask_types', None) is not None: return assets.mask_types
+    out = {}
+    try:
+        env = UnityPy.load(str(assets.directory / 'scriptableobjects_assets_all.bundle'))
+        for o in env.objects:
+            if o.type.name != 'MonoBehaviour': continue
+            raw = o.get_raw_data()
+            if b'MasksViewDescription' not in raw: continue
+            words, i = [], 0
+            while i + 4 <= len(raw):
+                n = struct.unpack_from('<i', raw, i)[0]; i += 4
+                if 3 < n < 200 and i + n <= len(raw) and all(32 <= c < 127 for c in raw[i:i + n]):
+                    words.append(raw[i:i + n].decode()); i += n + (-n % 4)
+                else: words.append(n)
+            starts = [i for i in range(len(words) - 1) if isinstance(words[i], str) and re.fullmatch('[0-9a-f]{32}', str(words[i + 1]))
+                      and not re.fullmatch('[0-9a-f]{32}', words[i])]
+            for a, b in zip(starts, starts[1:] + [len(words)]):
+                at = next((i for i in range(a, b) if str(words[i]).startswith('GUID:')), None)
+                if at is not None and at + 7 < b and words[at + 7] in (0, 1, 2, 3, 4): out[words[a]] = words[at + 7]
+    except Exception as e: print('mask list not read:', e, flush=True)
+    assets.mask_types = out
+    return out
+
+
+def fit_hair(assets, chosen):
+    """The game keeps four cuts of every hairstyle and shows the one that goes with the mask. Do the same."""
+    hair = next((p for p in chosen if p['slot'] == 'hair'), None)
+    m = hair and re.fullmatch(r'(.+)_Type0\d(?:NoMask)?', hair['name'])
+    if not m: return chosen
+    mask = next((p for p in chosen if p['slot'] == 'mask'), None)
+    kind = mask_types(assets).get(mask['name'], 3) if mask else 0  # 3 = the tight cut, right for the police hats that are not in the list
+    if kind == 1: return [p for p in chosen if p is not hair]
+    name = f'{m[1]}_Type0{kind}' if kind else m[1] + '_Type01NoMask'
+    cut = next((p for p in assets.parts.values() if p['slot'] == 'hair' and p['name'] == name and p['gender'] == hair['gender']), hair)
+    return [cut if p is hair else p for p in chosen]
 
 
 class CharacterAssets:
@@ -184,6 +250,7 @@ def build_character(JOB, assets):
                 f = tex(v.m_Texture)
                 if f: d['tex'][k] = f
             for k, v in M.m_SavedProperties.m_Colors: d['col'][k] = [v.r, v.g, v.b, v.a]
+            if st := texture_st(M): d['st'] = st
             mats[n] = d
         return n
 
@@ -244,7 +311,7 @@ def build_character(JOB, assets):
 
 
     # ---- skeleton from the player prefab (only the default body / head when not replaced)
-    chosen = [assets.parts[p] for p in JOB['parts']]
+    chosen = fit_hair(assets, [assets.parts[p] for p in JOB['parts']])
     slots = {p['slot'] for p in chosen}
     DEFAULT_KEEP = []
     if 'body' not in slots and 'naked' not in slots: DEFAULT_KEEP.append(r'_body_lod0$')
@@ -413,6 +480,13 @@ def build_character(JOB, assets):
         nodes[gi].update(p=[0, 0, 0], r=[0, 0, 0, 1])
         for n in nodes[gi:]:
             if 'mesh' in n and not n.get('skinned'): n['attach'] = True
+        if any(None in n['mats'] for n in nodes[gi:] if 'mesh' in n):
+            skin, maps = gun_skin(gun['path'], bundles[gun['bundle']].get_objects() if hasattr(bundles[gun['bundle']], 'get_objects') else
+                                  [o for f in bundles[gun['bundle']].files.values() if hasattr(f, 'objects') for o in f.objects.values()])
+            if skin:
+                mats[skin] = {'name': skin, 'col': {}, 'tex': {k: f for k, o in maps.items() if not (preview_textures and k not in preview_maps) and (f := tex(TexturePtr(o)))}}
+                for n in nodes[gi:]:
+                    if 'mesh' in n: n['mats'] = [x or skin for x in n['mats']]
         print('gun', gun['name'], flush=True)
 
     # ---- pose / animation from the game's clips

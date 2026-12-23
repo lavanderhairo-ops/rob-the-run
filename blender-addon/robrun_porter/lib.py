@@ -572,8 +572,22 @@ def make_mat(d, md, tag):
             nt.links.new(inv.outputs[0], bsdf.inputs['Roughness'])
     if 'glass' in md['name'].lower() and not shader:  # no shader info (older exports, vehicles): guess by name
         bsdf.inputs['Transmission Weight'].default_value = 1.0; bsdf.inputs['Roughness'].default_value = 0.05
+    _tile(nt, md)
     if is_foliage(shader, md['name']): foliage_shading(m)
     return m
+
+
+def _tile(nt, md):
+    """Texture scale and offset. The game reads every map of a surface with the base map's numbers; effects have their own per map."""
+    st = md.get('st') or {}
+    v = next((st[k] for k in ('_BaseMap', '_MainTex', '_BaseColorMap') if k in st), None)
+    if not v: return
+    uv = nt.nodes.new('ShaderNodeUVMap'); uv.location = (-1400, 0)
+    mp = nt.nodes.new('ShaderNodeMapping'); mp.location = (-1200, 0); mp.label = 'Texture scale'
+    mp.inputs['Scale'].default_value = (v[0], v[1], 1); mp.inputs['Location'].default_value = (v[2], v[3], 0)
+    nt.links.new(uv.outputs[0], mp.inputs[0])
+    for n in nt.nodes:
+        if n.type == 'TEX_IMAGE' and not n.inputs[0].links: nt.links.new(mp.outputs[0], n.inputs[0])
 
 
 PLANT_WORDS = ('agave', 'yucca', 'palm', 'cactus', 'bush', 'tree', 'grass', 'flower', 'cypress', 'leaf', 'leaves',
@@ -795,7 +809,11 @@ def rig(info, tag):
             ob.data.attributes.new('rr_n', 'FLOAT_VECTOR', 'CORNER').data.foreach_set('vector', game)
             bm = bmesh.new(); bm.from_mesh(ob.data)
             bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=0.0005)
-            _hard_edges(bm); bm.to_mesh(ob.data); bm.free()
+            _hard_edges(bm)
+            # pairs of triangles back to quads: smoothing plain triangles for the render pulled colour edges into zigzags
+            bmesh.ops.join_triangles(bm, faces=bm.faces[:], cmp_seam=False, cmp_sharp=True, cmp_uvs=True, cmp_vcols=False, cmp_materials=True,
+                                     angle_face_threshold=0.7, angle_shape_threshold=1.05)
+            bm.to_mesh(ob.data); bm.free()
             # stored normals differ per piece: they made lighting steps at seams
             if 'custom_normal' in ob.data.attributes:
                 ob.data.attributes.remove(ob.data.attributes['custom_normal'])
@@ -1437,7 +1455,11 @@ def polish_skin(meshes, rigid=()):
             nt.links.new(mathn(nt, 'MULTIPLY', mathn(nt, 'SUBTRACT', 1.0, _attr(nt, 'rr_neck')), 0.005), bsdf.inputs['Subsurface Scale'])
             bsdf.inputs['Subsurface Radius'].default_value = (1.0, 0.36, 0.2)
             if not head:  # tracksuit / clothing sheen, off on skin
-                nt.links.new(mathn(nt, 'SUBTRACT', 0.16, mathn(nt, 'MULTIPLY', skin, 0.16)), bsdf.inputs['Sheen Weight'])
+                sheen = mathn(nt, 'SUBTRACT', 0.16, mathn(nt, 'MULTIPLY', skin, 0.16)); bc = bsdf.inputs['Base Color'].links
+                if bc:  # black cloth stays black: the fuzz greyed it
+                    bw = nt.nodes.new('ShaderNodeRGBToBW'); nt.links.new(bc[0].from_socket, bw.inputs[0])
+                    lit = mathn(nt, 'MULTIPLY', bw.outputs[0], 6.0); lit.node.use_clamp = True; sheen = mathn(nt, 'MULTIPLY', sheen, lit)
+                nt.links.new(sheen, bsdf.inputs['Sheen Weight'])
                 bsdf.inputs['Sheen Roughness'].default_value = 0.66
                 bsdf.inputs['Sheen Tint'].default_value = (0.65, 0.55, 0.53, 1.0)
     for ob in rigid:  # helmets and masks: smooth with a light clear coat

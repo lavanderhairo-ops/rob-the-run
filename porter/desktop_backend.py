@@ -226,23 +226,16 @@ def prepare(source, cache, action, payload, build_preview=None):
         index = read_json(paths.DATA / "index.json")
         item = index["items"][payload]
         key = re.sub(r"[^A-Za-z0-9_.-]+", "_", item["path"])[-120:]
-        # Older dumps are valuable. Reuse them only if this filename identifies one item.
-        unique = sum(re.sub(r"[^A-Za-z0-9_.-]+", "_", entry["path"])[-120:] == key
-                     for entry in index["items"]) == 1
-        legacy = source / "out" / key
-        paint = "/Vehicles/" in item["path"] or "Cash" in item["path"]  # new export (paint zones / cash material) since 2026-12-19
-        if unique and not paint and (legacy / "scene.json").is_file():
-            folder = legacy
-        else:
-            fingerprint = hashlib.sha256((json.dumps(item, sort_keys=True) + ("paint3" if paint else "")).encode()).hexdigest()[:16]
-            key = f"{key[:80]}_{fingerprint}"
-            folder = out / key
-            if not ((folder / ".complete").is_file() and (folder / "scene.json").is_file()):
-                deps = index["deps"].get(item["bundle"], [item["bundle"]])
-                bundles = [paths.BUNDLES / name
-                           for name in [item["bundle"], *(d for d in deps if d != item["bundle"])]]
-                dump_here(source, cache, [key, item["path"], "", *bundles])
-                (folder / ".complete").touch()
+        # "export4": raise it when dump.py writes something new (4 = texture scale, gun skins), so old exports are not reused.
+        fingerprint = hashlib.sha256((json.dumps(item, sort_keys=True) + "export4").encode()).hexdigest()[:16]
+        key = f"{key[:80]}_{fingerprint}"
+        folder = out / key
+        if not ((folder / ".complete").is_file() and (folder / "scene.json").is_file()):
+            deps = index["deps"].get(item["bundle"], [item["bundle"]])
+            bundles = [paths.BUNDLES / name
+                       for name in [item["bundle"], *(d for d in deps if d != item["bundle"])]]
+            dump_here(source, cache, [key, item["path"], "", *bundles])
+            (folder / ".complete").touch()
         want_preview = True
     elif action == "map":
         sys.path.insert(0, str(root))
@@ -273,8 +266,8 @@ def prepare(source, cache, action, payload, build_preview=None):
         fingerprint = hashlib.sha256(json.dumps(job, sort_keys=True).encode()).hexdigest()[:16]
         want_preview = action != "character-export"
         fast_preview = action in ("character-preview", "character-preview-legacy")
-        prefix = {"character-preview": "character_preview_v3_", "character-preview-legacy": "character_preview_v2_",
-                  "character-export": "character_v2_"}
+        prefix = {"character-preview": "character_preview_v4_", "character-preview-legacy": "character_preview_v2_",
+                  "character-export": "character_v3_"}
         folder = out / (prefix.get(action, "character_v1_") + fingerprint)
         if not ((folder / ".complete").is_file() and (folder / "scene.json").is_file()):
             spec = out / (folder.name + ".job.json")
