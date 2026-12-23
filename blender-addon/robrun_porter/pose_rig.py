@@ -296,7 +296,6 @@ def build(ao):
             lo = min(lo, min(p.z for p in sole)); along += [(p - o3).dot(od) for p in sole]
         heel = l3 + d.normalized() * (min(along) + .012); heel.z = lo
         tip = l3 + d.normalized() * (max(along) - .015); tip.z = lo
-        balls = f1.copy(); balls.z = lo
         roots[s] = (min(along), max(along), lo)
         TH, SH = frame(l2 - l1, kx), frame(l3 - l2, kx)
         FK = frame(f1 - l3, kx); TO = frame(d, d.normalized().cross(UP))
@@ -310,9 +309,10 @@ def build(ao):
         bone(f'foot roll.{s}', FT, heel - d.normalized() * .06 + UP * .03, .04, f'foot.{s}', 'legs')
         bone(f'm heel.{s}', FT, heel, .04, f'foot.{s}', 'mechanism')
         bone(f'm tip.{s}', FT, tip, .04, f'm heel.{s}', 'mechanism')
-        bone(f'm ball.{s}', FT, balls, .04, f'm tip.{s}', 'mechanism')
+        bone(f'm ball.{s}', FT, f1, .04, f'm tip.{s}', 'mechanism')
         bone(f'm ankle.{s}', FT, l3, .04, f'm ball.{s}', 'mechanism')
-        bone(f'toes.{s}', TO, f1, .07, f'm tip.{s}', 'legs'); helper(g('foot_1'), f'toes.{s}', 'leg ik ' + s, True)
+        bone(f'toes.{s}', TO, f1, .07, f'm tip.{s}', 'legs')
+        bone(f'm toes ik.{s}', TO, f1, .07, f'm foot ik.{s}', 'mechanism'); helper(g('foot_1'), f'm toes ik.{s}', 'leg ik ' + s, True)  # turns with the control, stays on the foot
         bone(f'toes fk.{s}', TO, f1, .07, f'foot fk.{s}', 'legs'); helper(g('foot_1'), f'toes fk.{s}', 'leg ik ' + s, False)
         bone(f'm knee turn.{s}', frame(l3 - l1, kx), l1, .1, 'body', 'mechanism')
         pole(l1, l2, l3, f'knee.{s}', .42, f'm knee turn.{s}', 'legs', f'm shin ik.{s}')
@@ -439,6 +439,7 @@ def build(ao):
                 j = len(c.targets) - 1
                 cond = {0: 'v<0.5', 1: 'v>0.5 and v<1.5', 2: 'v>1.5'}[i]
                 drive(ao, f'pose.bones["m {sp} space.{s}"].constraints["{c.name}"].targets[{j}].weight', f'1.0 if {cond} else 0.0', {'v': ('path', f'["hand follows {s}"]')})
+        con(f'm toes ik.{s}', 'COPY_ROTATION', f'toes.{s}'); con(f'm toes ik.{s}', 'COPY_SCALE', f'toes.{s}')
         # foot roll
         r = {'r': ('path', f'pose.bones["foot roll.{s}"].rotation_euler[0]')}
         for n in (f'm heel.{s}', f'm ball.{s}', f'm tip.{s}', f'foot roll.{s}'): pb[n].rotation_mode = 'XYZ'
