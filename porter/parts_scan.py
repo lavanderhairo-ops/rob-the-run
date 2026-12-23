@@ -59,7 +59,7 @@ for b, o in scan_objects():
     else: slot = 'other'
     female = nm.lower().startswith('f_') or has('woman', 'fbodies', 'fheads', 'fhair', 'f_naked', 'f_prison')
     parts.append({'id': f'{o.assets_file.name}:{o.path_id}', 'name': nm, 'slot': slot,
-                  'gender': 'f' if female else ('any' if nm.startswith('prisonbody') else 'm' if (nm.lower().startswith('m_') or slot in ('beard',) or has('man', 'bodiesview', 'headsview', 'character-hair')) else 'any'),
+                  'gender': 'f' if female else ('m' if nm.startswith('prisonbody') else 'm' if (nm.lower().startswith('m_') or slot in ('beard',) or has('man', 'bodiesview', 'headsview', 'character-hair')) else 'any'),
                   'bundle': bun, 'fields': sorted(k for k in t if k not in ('m_GameObject', 'm_Script', 'm_Enabled', 'm_Name'))})
 # hair / beard / mask: *_meshes + *_materials pairs -> merge
 merged, pairs = [], {}

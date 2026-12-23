@@ -21,7 +21,7 @@ How to install the Blender add-on and use the app: [tools/README.txt](tools/READ
 ## Build
 ```
 dotnet publish app -c Release -o app/bin/publish
-python tools/make_release.py 1.0.0
+python tools/make_release.py 1.3.0
 ```
 Needs Python 3.14 with `UnityPy`, `TypeTreeGeneratorAPI`, `numpy`, `Pillow`.
 

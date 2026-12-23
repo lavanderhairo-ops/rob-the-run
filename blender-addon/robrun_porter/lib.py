@@ -111,6 +111,374 @@ def make_terrain(d, md, m, nt, bsdf):
     return m
 
 
+def _bumps(d, md, nt, bsdf, nrm):
+    im = load_img(d, nrm)
+    if not im: return
+    im.colorspace_settings.name = 'Non-Color'
+    n = nt.nodes.new('ShaderNodeTexImage'); n.image = im; n.location = (-1000, -300)
+    n.image.alpha_mode = 'CHANNEL_PACKED'
+    # Rob Run normals are DXT5nm: X in alpha, Y in green, Z rebuilt
+    sp = nt.nodes.new('ShaderNodeSeparateColor'); sp.location = (-800, -400)
+    cb = nt.nodes.new('ShaderNodeCombineColor'); cb.location = (-550, -350)
+    nt.links.new(n.outputs['Color'], sp.inputs['Color'])
+    nt.links.new(n.outputs['Alpha'], cb.inputs[0]); nt.links.new(sp.outputs[1], cb.inputs[1]); cb.inputs[2].default_value = 1.0
+    if md.get('character'):  # the real Z, sqrt(1 - x2 - y2): with Z = 1 steep folds and wrinkles came out too flat
+        xy = nt.nodes.new('ShaderNodeCombineColor'); xy.inputs[2].default_value = 0.5; xy.location = (-800, -600)
+        nt.links.new(n.outputs['Alpha'], xy.inputs[0]); nt.links.new(sp.outputs[1], xy.inputs[1])
+        off = nt.nodes.new('ShaderNodeVectorMath'); off.operation = 'MULTIPLY_ADD'; off.inputs[1].default_value = (2, 2, 2); off.inputs[2].default_value = (-1, -1, -1)
+        dot = nt.nodes.new('ShaderNodeVectorMath'); dot.operation = 'DOT_PRODUCT'
+        nt.links.new(xy.outputs[0], off.inputs[0]); nt.links.new(off.outputs[0], dot.inputs[0]); nt.links.new(off.outputs[0], dot.inputs[1])
+        z2 = nt.nodes.new('ShaderNodeMath'); z2.operation = 'SUBTRACT'; z2.inputs[0].default_value = 1.0; z2.use_clamp = True
+        z = nt.nodes.new('ShaderNodeMath'); z.operation = 'SQRT'
+        pk = nt.nodes.new('ShaderNodeMath'); pk.operation = 'MULTIPLY_ADD'; pk.inputs[1].default_value = 0.5; pk.inputs[2].default_value = 0.5
+        nt.links.new(dot.outputs['Value'], z2.inputs[1]); nt.links.new(z2.outputs[0], z.inputs[0]); nt.links.new(z.outputs[0], pk.inputs[0]); nt.links.new(pk.outputs[0], cb.inputs[2])
+        for i, x in enumerate((off, dot, z2, z, pk)): x.location = (-800 + i * 60, -780 - i * 40)
+    nm = nt.nodes.new('ShaderNodeNormalMap'); nm.location = (-300, -300)
+    nt.links.new(cb.outputs['Color'], nm.inputs['Color']); nt.links.new(nm.outputs['Normal'], bsdf.inputs['Normal'])
+
+
+def _hair_px(raw, cols):
+    """Hair colour per pixel, from the raw 0..1 texture."""
+    first, second, brow = cols
+    if brow: return np.array(first, np.float32) * (raw[..., :3] @ np.array([0.2126, 0.7152, 0.0722], np.float32))[..., None]
+    a, b = np.array(first, np.float32), np.array(second, np.float32)
+    return (a + (b - a) * raw[..., 1:2]) * raw[..., :1]
+
+
+def _hair(d, md, m, nt, bsdf, im):
+    """FACT: a hair card texture is no picture: red = strand shading, green = where the second colour goes (_BaseMapAsSecondMask),
+    alpha = cut-out. INFERENCE: main colour = _HairColorR with _HairSecondColorR; the others are not named in the data."""
+    N, K = nt.nodes, nt.links; col, t = md['col'], md['tex']
+    brow = any(w in md['name'].lower() for w in ('brow', 'lash'))
+    first = srgb_lin(col['_HairColorR'])[:3]; second = srgb_lin(col.get('_HairSecondColorR') or col['_HairColorR'])[:3]
+    m['rr_hair'] = [*first, *second, float(brow)]
+    if brow: m.roughness = m.metallic = 1.0
+    im.colorspace_settings.name = 'Non-Color'; im.alpha_mode = 'CHANNEL_PACKED'
+    n = N.new('ShaderNodeTexImage'); n.image = im; n.location = (-1000, 300)
+    if brow: n.interpolation = 'Cubic'  # 128 pixels wide: blocky up close
+    def mix(kind, f, a, b, label=''):
+        x = N.new('ShaderNodeMix'); x.data_type = 'RGBA'; x.blend_type = kind; x.label = label
+        for sock, v in ((x.inputs['Factor'], f), (x.inputs[6], a), (x.inputs[7], b)):
+            if isinstance(v, bpy.types.NodeSocket): K.new(v, sock)
+            else: sock.default_value = v
+        return x.outputs[2]
+    if brow:
+        bw = N.new('ShaderNodeRGBToBW'); K.new(n.outputs['Color'], bw.inputs[0]); out = mix('MULTIPLY', 1.0, bw.outputs[0], (*first, 1), 'Brow colour')
+        bsdf.inputs['Roughness'].default_value = 0.8; bsdf.inputs['Specular IOR Level'].default_value = 0.02
+    else:
+        sp = N.new('ShaderNodeSeparateColor'); K.new(n.outputs['Color'], sp.inputs[0])
+        floor = N.new('ShaderNodeMath'); floor.operation = 'MAXIMUM'; floor.inputs[1].default_value = 0.5; K.new(sp.outputs[0], floor.inputs[0])  # the texture is black beside the strands: soft edges drew black lines
+        out = mix('MULTIPLY', 1.0, mix('MIX', sp.outputs[1], (*first, 1), (*second, 1), 'Hair colour, second colour'), floor.outputs[0])
+        bsdf.inputs['Roughness'].default_value = 0.4; bsdf.inputs['Specular IOR Level'].default_value = 0.4
+        if t.get('_BumpMap'): _bumps(d, md, nt, bsdf, t['_BumpMap'])
+    K.new(out, bsdf.inputs['Base Color']); K.new(n.outputs['Alpha'], bsdf.inputs['Alpha'])
+    if not brow:
+        try: _strands(nt, bsdf)
+        except Exception: traceback.print_exc()
+    if not brow and t.get('_MaskMap') and (mi := load_img(d, t['_MaskMap'])):
+        mi.colorspace_settings.name = 'Non-Color'
+        a = N.new('ShaderNodeTexImage'); a.image = mi; a.location = (-1000, 700); _shade(nt, bsdf, a, 0.5, '_MAS' in t['_MaskMap'])
+    return m
+
+
+def _node_kit(nt):
+    """Short helpers to wire shader nodes: math, vector math, mix colour, soft step."""
+    N, K = nt.nodes, nt.links
+    def put(sock, v):
+        if isinstance(v, bpy.types.NodeSocket): K.new(v, sock)
+        elif v is not None: sock.default_value = v
+    def M(op, *a, clamp=False):
+        n = N.new('ShaderNodeMath'); n.operation = op; n.use_clamp = clamp
+        for q, v in zip(n.inputs, a): put(q, v)
+        return n.outputs[0]
+    def V(op, *a):
+        n = N.new('ShaderNodeVectorMath'); n.operation = op
+        for q, v in zip(n.inputs, a): put(q, v)
+        return n.outputs['Value'] if op in ('DOT_PRODUCT', 'LENGTH') else n.outputs[0]
+    def scale(v, f):
+        n = N.new('ShaderNodeVectorMath'); n.operation = 'SCALE'; put(n.inputs[0], v); put(n.inputs['Scale'], f); return n.outputs[0]
+    def mix(f, a, b, kind='MIX'):
+        n = N.new('ShaderNodeMix'); n.data_type = 'RGBA'; n.blend_type = kind; put(n.inputs['Factor'], f); put(n.inputs[6], a); put(n.inputs[7], b); return n.outputs[2]
+    def step(x, lo, hi, a=0.0, b=1.0):
+        n = N.new('ShaderNodeMapRange'); n.interpolation_type = 'SMOOTHSTEP'
+        for q, v in zip(n.inputs, (x, lo, hi, a, b)): put(q, v)
+        return n.outputs[0]
+    return M, V, scale, mix, step
+
+
+def _strands(nt, bsdf):
+    """Hair strips look flat: give them single strands. Every strand gets its own shade, sends the light back at its own spot
+    along the hair, and the soft edges of a strip break up into hairs. The strips run from root to tip along V."""
+    N, K = nt.nodes, nt.links; M, V, scale, mix, step = _node_kit(nt)
+    uv = N.new('ShaderNodeUVMap'); lay = lambda x, y: V('MULTIPLY', uv.outputs[0], (x, y, 1.0))
+    def noise(vec, detail):
+        n = N.new('ShaderNodeTexNoise'); n.inputs['Scale'].default_value = 1.0; n.inputs['Detail'].default_value = detail; K.new(vec, n.inputs['Vector']); return step(n.outputs[0], 0.3, 0.7)
+    fine, lock = noise(lay(520.0, 3.0), 1.0), noise(lay(110.0, 2.0), 1.0)
+    bc = bsdf.inputs['Base Color']; src = bc.links[0].from_socket
+    shade = M('ADD', 0.68, M('ADD', M('MULTIPLY', fine, 0.38), M('MULTIPLY', lock, 0.28)))
+    cc = N.new('ShaderNodeCombineColor')
+    for i in range(3): K.new(shade, cc.inputs[i])
+    K.new(mix(1.0, src, cc.outputs[0], 'MULTIPLY'), bc)
+    al = bsdf.inputs['Alpha']; a = al.links[0].from_socket
+    fray = M('SUBTRACT', M('MULTIPLY', a, 2.2), M('MULTIPLY', fine, 1.2), clamp=True)
+    lp = N.new('ShaderNodeLightPath')  # hair lets light through: full shadows drew black lines between the strips
+    K.new(M('MULTIPLY', fray, M('SUBTRACT', 1.0, M('MULTIPLY', lp.outputs['Is Shadow Ray'], 0.4))), al)
+    tan = N.new('ShaderNodeTangent'); tan.direction_type = 'UV_MAP'
+    no = bsdf.inputs['Normal']; nrm = no.links[0].from_socket if no.links else N.new('ShaderNodeNewGeometry').outputs['Normal']
+    along = V('CROSS_PRODUCT', nrm, tan.outputs[0])
+    bent = V('ADD', nrm, V('ADD', scale(along, M('MULTIPLY', M('SUBTRACT', M('ADD', M('MULTIPLY', fine, 0.6), M('MULTIPLY', lock, 0.4)), 0.5), 0.55)), scale(tan.outputs[0], M('MULTIPLY', M('SUBTRACT', fine, 0.5), 0.45))))
+    K.new(V('NORMALIZE', bent), no)
+    bsdf.inputs['Roughness'].default_value = 0.36; bsdf.inputs['Specular IOR Level'].default_value = 0.5
+    bsdf.inputs['Anisotropic'].default_value = 0.7; K.new(tan.outputs[0], bsdf.inputs['Tangent'])  # Cycles only: the shine runs across the strands
+
+
+def _loose_hairs(ob, count=1300, seed=7):
+    """Fine single hairs that follow the strips and lift off a little, so the outline is not a cut edge."""
+    from mathutils.bvhtree import BVHTree
+    import random
+    me = ob.data; m = me.materials[0] if me.materials else None
+    if not m or 'rr_hair' not in m or not me.uv_layers or 'rr loose' in ob: return 0
+    rnd = random.Random(seed); k = len(me.vertices); up = list(range(k))
+    def root(i):
+        while up[i] != i: up[i] = up[up[i]]; i = up[i]
+        return i
+    for e in me.edges: up[root(e.vertices[0])] = root(e.vertices[1])
+    uv = np.empty(len(me.loops) * 2, np.float32); me.uv_layers[0].data.foreach_get('uv', uv); uv = uv.reshape(-1, 2)
+    co = np.empty(k * 3, np.float32); me.vertices.foreach_get('co', co); co = co.reshape(-1, 3)
+    me.calc_loop_triangles(); T = np.empty(len(me.loop_triangles) * 3, int); me.loop_triangles.foreach_get('loops', T); T = T.reshape(-1, 3)
+    lv = np.empty(len(me.loops), int); me.loops.foreach_get('vertex_index', lv); I = np.array([root(i) for i in range(k)])
+    isl = I[lv[T[:, 0]]]; P = co[lv[T]]; area = np.linalg.norm(np.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0]), axis=1)
+    names, inv = np.unique(isl, return_inverse=True); inv = inv.ravel(); size = np.bincount(inv, area)
+    z = inv.astype(np.float32); fl = np.concatenate([np.concatenate([uv[T[:, j]], z[:, None]], 1) for j in range(3)])
+    n = len(T); tree = BVHTree.FromPolygons(fl.tolist(), [(i, i + n, i + 2 * n) for i in range(n)], all_triangles=True)
+    mid = co.mean(0); lo = np.full((len(names), 2), 9.0); hi = -lo
+    for j in range(3): np.minimum.at(lo, inv, uv[T[:, j]]); np.maximum.at(hi, inv, uv[T[:, j]])
+    tex = next((x for x in m.node_tree.nodes if x.type == 'TEX_IMAGE' and x.image and 'BaseMap' in x.image.name), None); px = _pixels(tex.image); H, W = px.shape[:2]
+    Vx, F, made = [], [], 0; pick = rnd.choices(range(len(names)), weights=(size + 1e-9).tolist(), k=count * 2)
+    for c in pick:
+        if made >= count: break
+        u = rnd.uniform(lo[c][0], hi[c][0]); pts = []; steps = 14
+        for i in range(steps):
+            v = hi[c][1] + (lo[c][1] - hi[c][1]) * (i + .5) / steps
+            hit = tree.ray_cast(Vector((u, v, c - .4)), Vector((0, 0, 1)), .8)[2]
+            if hit is None or px[int(v * H) % H, int(u * W) % W, 3] < .35:
+                if len(pts) > 3: break
+                pts = []; continue
+            q = uv[T[hit]]; A = np.array([[q[0][0], q[1][0], q[2][0]], [q[0][1], q[1][1], q[2][1]], [1, 1, 1]], float)
+            try: w = np.linalg.solve(A, (u, v, 1.0))
+            except np.linalg.LinAlgError: continue
+            p = w @ P[hit]; f = np.cross(P[hit][1] - P[hit][0], P[hit][2] - P[hit][0]); f = f / (np.linalg.norm(f) + 1e-12)
+            pts.append((p, f if f @ (p - mid) > 0 else -f))
+        if len(pts) < 4: continue
+        L = np.array([p for p, _ in pts]); step = np.linalg.norm(np.diff(L, axis=0), axis=1)
+        if step.max() > 4 * np.median(step) or step.sum() < .012: continue
+        tip = L[-1] - L[-2]; tip = tip / (np.linalg.norm(tip) + 1e-9) * rnd.uniform(.002, .009); L = np.vstack([L, L[-1] + tip])
+        nr = np.array([f for _, f in pts] + [pts[-1][1]]); s = np.linspace(0, 1, len(L))[:, None]
+        side = np.cross(nr, np.gradient(L, axis=0)); side /= np.linalg.norm(side, axis=1)[:, None] + 1e-9
+        reach = min(1.0, step.sum() / .08); lift = rnd.random() ** 2 * .008 * reach + .0004; sway = rnd.gauss(0, .0022) * reach; ph = rnd.uniform(0, 6.3)
+        L = L + nr * (lift * s ** 1.3 + .0003) + side * sway * (s ** 1.4 + .35 * s * np.sin(ph + 5 * s))
+        t = np.gradient(L, axis=0); t /= np.linalg.norm(t, axis=1)[:, None] + 1e-9; a = np.cross(t, nr); a /= np.linalg.norm(a, axis=1)[:, None] + 1e-9; b = np.cross(t, a)
+        r = .000075 * (1.0 - .75 * s); b0 = len(Vx)
+        for g in range(3): ang = g * 2.0944; Vx += [tuple(x) for x in L + r * (a * np.cos(ang) + b * np.sin(ang))]
+        q = len(L)
+        for g in range(3):
+            g2 = (g + 1) % 3
+            F += [(b0 + g * q + i, b0 + g * q + i + 1, b0 + g2 * q + i + 1, b0 + g2 * q + i) for i in range(q - 1)]
+        made += 1
+    if not made: return 0
+    import bmesh
+    h = list(m['rr_hair']); flat = px.reshape(-1, px.shape[-1]); tone = _hair_px(flat[flat[:, 3] > .6][::50], (h[:3], h[3:6], False)).mean(0)
+    x = bpy.data.materials.new(m.name + ' loose'); x.use_nodes = True; x['rr_hair'] = [*map(float, tone), *map(float, tone), 1.0]; nt = x.node_tree
+    bs = next(q for q in nt.nodes if q.type == 'BSDF_PRINCIPLED'); ge = nt.nodes.new('ShaderNodeNewGeometry'); va = nt.nodes.new('ShaderNodeMapRange'); va.inputs[3].default_value = .6; va.inputs[4].default_value = 1.25
+    nt.links.new(ge.outputs['Random Per Island'], va.inputs[0]); cc = nt.nodes.new('ShaderNodeCombineColor')
+    for i in range(3): nt.links.new(va.outputs[0], cc.inputs[i])
+    mu = nt.nodes.new('ShaderNodeMix'); mu.data_type = 'RGBA'; mu.blend_type = 'MULTIPLY'; mu.inputs['Factor'].default_value = 1; mu.inputs[6].default_value = (*map(float, tone), 1); nt.links.new(cc.outputs[0], mu.inputs[7])
+    nt.links.new(mu.outputs[2], bs.inputs['Base Color']); bs.inputs['Roughness'].default_value = .45; bs.inputs['Specular IOR Level'].default_value = .3
+    x.diffuse_color = (*map(float, tone), 1)
+    y, z0 = np.unravel_index(int(np.where(px[..., 3] > .9, -abs(px[..., 0] - .75), -9).argmax()), (H, W)); spot = ((z0 + .5) / W, (y + .5) / H)  # a solid hair pixel
+    me.materials.append(x); slot = len(me.materials) - 1
+    bm = bmesh.new(); bm.from_mesh(me); lay = bm.loops.layers.uv.active; nv = [bm.verts.new(c) for c in Vx]
+    for f in F:
+        q = bm.faces.new([nv[i] for i in f]); q.smooth = True; q.material_index = slot
+        for l in q.loops: l[lay].uv = spot
+    bm.to_mesh(me); bm.free(); ob['rr loose'] = made
+    return made
+
+
+EYE_IRIS = 0.45  # iris radius / eyeball radius. FACT: the same on every head texture
+
+
+def _eye_material(name, iris):
+    """Eye in one material: iris with fibres and depth, soft white, and a clear wet layer that bulges over the iris."""
+    m = bpy.data.materials.new(name); m.use_nodes = True; nt = m.node_tree; N, K = nt.nodes, nt.links; M, V, scale, mix, step = _node_kit(nt)
+    b = next(n for n in N if n.type == 'BSDF_PRINCIPLED')
+    def knob(kind, label, v):
+        n = N.new(kind); n.name = 'RR ' + label; n.label = label.capitalize(); n.outputs[0].default_value = v; return n.outputs[0]
+    colour = knob('ShaderNodeRGB', 'iris', (*iris, 1)); size = knob('ShaderNodeValue', 'pupil', 0.47); glint = knob('ShaderNodeValue', 'catchlight', 0.6)
+    at = N.new('ShaderNodeAttribute'); at.attribute_name = 'rr_ball'; sp = N.new('ShaderNodeSeparateXYZ'); K.new(at.outputs['Vector'], sp.inputs[0]); X, Y, Z = sp.outputs
+    r = M('SQRT', M('ADD', M('MULTIPLY', X, X), M('MULTIPLY', Z, Z))); r = M('ADD', r, M('MULTIPLY', M('GREATER_THAN', Y, 0.0), 2.0)); t = M('DIVIDE', r, EYE_IRIS); safe = M('MAXIMUM', r, 0.001)
+    ring = lambda k, d: V('ADD', scale(at.outputs['Vector'], M('DIVIDE', k, safe)), V('MULTIPLY', (1.0, 1.0, 1.0), N_xyz(N, K, M('MULTIPLY', t, d))))
+    def noise(vec, detail, lo=.3, hi=.7):
+        n = N.new('ShaderNodeTexNoise'); n.inputs['Scale'].default_value = 1.0; n.inputs['Detail'].default_value = detail; K.new(vec, n.inputs['Vector']); return step(n.outputs[0], lo, hi)
+    fib, wide = noise(ring(11.0, 1.6), 3.0), noise(ring(3.0, 2.2), 2.0)
+    light = M('ADD', 0.45, M('ADD', M('MULTIPLY', fib, 0.85), M('MULTIPLY', wide, 0.35)))
+    light = M('MULTIPLY', light, M('ADD', 0.75, step(t, 0.35, 0.8, 0.75, 0.0)))  # brighter around the pupil
+    light = M('MULTIPLY', light, step(t, 0.74, 1.0, 1.0, 0.12))  # dark outer ring
+    light = M('MULTIPLY', light, step(t, M('SUBTRACT', size, .05), M('ADD', size, .05)))  # pupil
+    cc = N.new('ShaderNodeCombineColor')
+    for i in range(3): K.new(light, cc.inputs[i])
+    iris_c = mix(1.0, colour, cc.outputs[0], 'MULTIPLY')
+    vo = N.new('ShaderNodeTexVoronoi'); vo.feature = 'DISTANCE_TO_EDGE'; vo.inputs['Scale'].default_value = 5.0
+    wob = N.new('ShaderNodeTexNoise'); wob.inputs['Scale'].default_value = 7.0; K.new(at.outputs['Vector'], wob.inputs['Vector']); K.new(V('ADD', at.outputs['Vector'], scale(wob.outputs['Color'], .35)), vo.inputs['Vector'])
+    vein = M('MULTIPLY', step(vo.outputs[0], 0.0, 0.035, 1.0, 0.0), step(r, .58, .95, 0.0, 0.42))
+    white = mix(step(r, .5, 1.0), (.60, .575, .55, 1), (.40, .27, .235, 1)); white = mix(vein, white, (.36, .07, .05, 1))
+    edge = step(t, .93, 1.07); K.new(mix(edge, iris_c, white), b.inputs['Base Color'])
+    b.inputs['Roughness'].default_value = .5; b.inputs['Specular IOR Level'].default_value = 0.0  # all shine comes from the clear layer
+    K.new(M('MULTIPLY', edge, .25), b.inputs['Subsurface Weight']); b.inputs['Subsurface Scale'].default_value = .002
+    def bump(h, dist, k=1.0):
+        n = N.new('ShaderNodeBump'); n.inputs['Distance'].default_value = dist; n.inputs['Strength'].default_value = k; K.new(h, n.inputs['Height']); return n.outputs[0]
+    e = M('MINIMUM', t, 1.0); dome = M('SUBTRACT', 1.0, M('MULTIPLY', e, e))
+    only = M('MULTIPLY', step(t, M('ADD', size, .02), M('ADD', size, .15)), step(t, .8, 1.0, 1.0, 0.0))  # no fibres in the pupil and the white
+    K.new(bump(M('SUBTRACT', M('MULTIPLY', M('MULTIPLY', fib, only), .04), dome), .0014), b.inputs['Normal'])  # iris: a shallow bowl, lit on the side away from the light
+    clear = bump(M('MULTIPLY', dome, dome), .0011); K.new(clear, b.inputs['Coat Normal'])
+    b.inputs['Coat Weight'].default_value = .3;  # a big lamp close by would grey out the pupil at full strength
+    m.roughness = m.metallic = 1.0  # solid view: no shine over the pupil
+    b.inputs['Coat Roughness'].default_value = .02; b.inputs['Coat IOR'].default_value = 1.376
+    # catchlight: a soft window up and to the left, seen in the clear layer, also when no lamp is placed for it
+    ge = N.new('ShaderNodeNewGeometry'); tr = N.new('ShaderNodeVectorTransform'); tr.vector_type = 'VECTOR'; tr.convert_from = 'WORLD'; tr.convert_to = 'CAMERA'
+    K.new(V('REFLECT', scale(ge.outputs['Incoming'], -1.0), clear), tr.inputs[0]); L = Vector((-.42, .50, -.76)).normalized()
+    spot = step(V('DOT_PRODUCT', tr.outputs[0], tuple(L)), .955, .972); K.new(M('MULTIPLY', spot, glint), b.inputs['Emission Strength']); b.inputs['Emission Color'].default_value = (1, .98, .95, 1)
+    return m
+
+
+def N_xyz(N, K, v):
+    n = N.new('ShaderNodeCombineXYZ'); K.new(v, n.inputs[0]); K.new(v, n.inputs[1]); return n.outputs[0]
+
+
+def paint_eyes(m):
+    """The eye picture for solid view, from the colours set on the material."""
+    N = m.node_tree.nodes; c = np.array(N['RR iris'].outputs[0].default_value[:3]); size = N['RR pupil'].outputs[0].default_value; w = 256
+    y, x = (np.mgrid[0:w, 0:w] + .5) / w * 2 - 1; t = np.sqrt(x * x + y * y) / EYE_IRIS; a = np.arctan2(y, x)
+    sm = lambda v, lo, hi: (lambda q: q * q * (3 - 2 * q))(np.clip((v - lo) / (hi - lo), 0, 1))
+    f = (.95 + .22 * np.sin(a * 23 + 2 * np.sin(a * 7)) + .15 * np.sin(a * 41 + t * 5)) * (1.5 - .75 * sm(t, .35, .8)) * (1 - .88 * sm(t, .74, 1)) * sm(t, size - .05, size + .05)
+    e = sm(t, .93, 1.07)[..., None]; g = sm(t * EYE_IRIS, .5, 1)[..., None]
+    rgb = np.clip(c * f[..., None], 0, 1) * (1 - e) + (np.array((.60, .575, .55)) * (1 - g) + np.array((.40, .27, .235)) * g) * e
+    rgb += .8 * np.exp(-(((x + .13) / .05) ** 2 + ((y - .15) / .05) ** 2) ** 2)[..., None] * min(1, N['RR catchlight'].outputs[0].default_value / .6)
+    px = np.ones((w, w, 4), np.float32); px[..., :3] = _srgb(np.clip(rgb, 0, 1)); n = N.get('RR solid')
+    if n and n.image and tuple(n.image.size) == (w, w):
+        n.image.pixels.foreach_set(px.ravel()); n.image.update()
+        if n.image.packed_file: n.image.pack()
+    else: _solid_node(m, m.name + ' solid', px, w, w)
+    N.active = N['RR solid']
+
+
+def make_eyes(ob, n=14):
+    """The game's eyeball is a 73 point ball with a small painted iris. Put a smooth ball in the same place, on the same bone."""
+    import bmesh
+    me = ob.data; at = me.attributes.get('rr_eye')
+    if not at or not me.uv_layers or me.attributes.get('rr_ball'): return None
+    hit = np.empty(len(me.vertices), np.float32); at.data.foreach_get('value', hit); hit = hit > .5
+    base = next((x for m in me.materials if m and m.use_nodes for x in m.node_tree.nodes if x.type == 'TEX_IMAGE' and x.image and 'BaseMap' in x.image.name), None)
+    balls = []
+    for s in 'LR':
+        g = ob.vertex_groups.get(f'{s}_head01_eye_jnt')
+        if not g: return None
+        ids = [v.index for v in me.vertices if hit[v.index] and any(q.group == g.index and q.weight > .5 for q in v.groups)]
+        if len(ids) < 30: return None
+        P = np.array([me.vertices[i].co for i in ids]); keep = np.ones(len(P), bool)
+        for _ in range(4):  # ball through the points; strays (tear line and such) drop out
+            q = np.linalg.lstsq(np.c_[2 * P[keep], np.ones(keep.sum())], (P[keep] ** 2).sum(1), rcond=None)[0]; c = q[:3]; R = float((q[3] + c @ c) ** .5); d = np.linalg.norm(P - c, axis=1); keep = abs(d - R) < .04 * R
+            if keep.sum() < 30: return None
+        balls.append((s, g.index, c, R, {ids[i] for i in range(len(ids)) if d[i] < 1.02 * R}))
+    iris = None
+    if base:  # the painted iris colour
+        px = _pixels(base.image); H, W = px.shape[:2]; uv = me.uv_layers[0].data; _, _, c, R, ids = balls[0]
+        A = np.array([(*((np.array(me.vertices[l.vertex_index].co) - c) / R), *uv[l.index].uv) for l in me.loops if l.vertex_index in ids]); A = A[A[:, 1] < -.6]
+        if len(A) > 5:
+            S = np.linalg.lstsq(np.c_[A[:, 0], A[:, 2], np.ones(len(A))], A[:, 3:], rcond=None)[0]; a = np.linspace(0, 6.283, 60)
+            q = np.concatenate([np.c_[t * np.cos(a), t * np.sin(a), np.ones(60)] for t in np.linspace(.22, .38, 7)]) @ S
+            c3 = _lin_a(px[(q[:, 1] * H).astype(int) % H, (q[:, 0] * W).astype(int) % W, :3]); lum = c3 @ np.array((.2126, .7152, .0722)); top = c3[lum >= np.quantile(lum, .7)].mean(0)
+            iris = top * 1.25
+    lum = float(iris @ np.array((.2126, .7152, .0722))) if iris is not None else 0
+    if lum < .012: iris = np.array((.050, .024, .011))  # painted plain black: very dark brown, so the eye has life
+    m = _eye_material(ob.name + ' eyes', [float(x) for x in np.clip(iris, 0, 1)]); m['rr_eye_own'] = [float(x) for x in np.clip(iris, 0, 1)]; me.materials.append(m); slot = len(me.materials) - 1
+    bm = bmesh.new(); bm.from_mesh(me); bm.verts.ensure_lookup_table()
+    gone = set().union(*(q[4] for q in balls)); ball = bm.verts.layers.float_vector.new('rr_ball'); ey = bm.verts.layers.float.get('rr_eye'); de = bm.verts.layers.deform.verify(); lay = bm.loops.layers.uv.active
+    bmesh.ops.delete(bm, geom=[bm.verts[i] for i in gone], context='VERTS')
+    for s, g, c, R, _ in balls:
+        vs = {}
+        def vert(p):  # p on a cube: an even ball without poles, which would pinch the shine
+            k = tuple(round(float(x), 5) for x in p)
+            if k not in vs:
+                w = np.tan(np.array(p) * .7854); w = w / np.linalg.norm(w); v = vs[k] = bm.verts.new(c + w * R); v[ball] = Vector(w); v[de][g] = 1.0
+                if ey: v[ey] = 1.0
+            return vs[k]
+        for ax in range(3):
+            for sg in (-1, 1):
+                def at_(i, j):
+                    p = [0, 0, 0]; p[ax] = sg; p[(ax + 1) % 3] = i / n * 2 - 1; p[(ax + 2) % 3] = j / n * 2 - 1; return vert(p)
+                for i in range(n):
+                    for j in range(n):
+                        q = [at_(i, j), at_(i + 1, j), at_(i + 1, j + 1), at_(i, j + 1)]
+                        f = bm.faces.new(q if sg > 0 else q[::-1]); f.smooth = True; f.material_index = slot
+                        for l in f.loops: b = l.vert[ball]; l[lay].uv = (b.x * .5 + .5, b.z * .5 + .5)
+    bm.to_mesh(me); bm.free(); paint_eyes(m)
+    return m
+
+
+def eye_materials(ao):
+    return [m for o in ao.children if o.type == 'MESH' for m in o.data.materials if m and 'rr_eye_own' in m]
+
+
+def eye_look(ao):
+    """What was set on the eyes: (colour or None when it is still the game's, pupil, catchlight)."""
+    for m in eye_materials(ao):
+        N = m.node_tree.nodes; c = list(N['RR iris'].outputs[0].default_value[:3])
+        return (c if max(abs(a - b) for a, b in zip(c, m['rr_eye_own'])) > 1e-4 else None), N['RR pupil'].outputs[0].default_value, N['RR catchlight'].outputs[0].default_value
+
+
+def set_eyes(ao, colour=None, pupil=None, catchlight=None, own=False):
+    for m in eye_materials(ao):
+        N = m.node_tree.nodes
+        if own: colour = list(m['rr_eye_own'])
+        if colour is not None: N['RR iris'].outputs[0].default_value = (*colour[:3], 1)
+        if pupil is not None: N['RR pupil'].outputs[0].default_value = pupil
+        if catchlight is not None: N['RR catchlight'].outputs[0].default_value = catchlight
+        paint_eyes(m)
+
+
+def skin_materials(ao):
+    return [m for m in dict.fromkeys(m for o in ao.children if o.type == 'MESH' for m in o.data.materials) if m and m.use_nodes and 'RR skin detail' in m.node_tree.nodes]
+
+
+def skin_look(ao):
+    for m in skin_materials(ao): return tuple(m.node_tree.nodes[n].outputs[0].default_value for n in ('RR skin detail', 'RR skin shine'))
+
+
+def set_skin(ao, detail=None, shine=None):
+    """Head and body together, or the neck would not match."""
+    for m in skin_materials(ao):
+        for n, v in (('RR skin detail', detail), ('RR skin shine', shine)):
+            if v is not None: m.node_tree.nodes[n].outputs[0].default_value = v
+
+
+def _lashes(meshes):
+    """Eyelashes share the brow material but come without a texture layout, and their vertex colour is black."""
+    for ob in meshes:
+        me = ob.data
+        if 'lash' not in ob.name.lower() or me.uv_layers or not me.materials or not me.materials[0]: continue
+        m = me.materials[0]; k = next((x for x in m.node_tree.nodes if x.type == 'TEX_IMAGE' and x.image), None)
+        if not k: continue
+        a = _pixels(k.image)[..., 3]; y, x = np.unravel_index(int(a.argmax()), a.shape)
+        lay = me.uv_layers.new(name='UV0'); lay.data.foreach_set('uv', np.tile(((x + 0.5) / a.shape[1], (y + 0.5) / a.shape[0]), len(me.loops)))
+        c = m.copy(); c.name = m.name + ' lashes'; me.materials[0] = c
+        b = next(q for q in c.node_tree.nodes if q.type == 'BSDF_PRINCIPLED')
+        for s in ('Base Color', 'Alpha'):
+            for l in list(b.inputs[s].links): c.node_tree.links.remove(l)
+        b.inputs['Base Color'].default_value = (0.004, 0.004, 0.004, 1); b.inputs['Alpha'].default_value = 1.0; b.inputs['Roughness'].default_value = 0.7; b.inputs['Specular IOR Level'].default_value = 0.05
+        c['rr_hair'] = [0.004] * 6 + [1.0]
+
+
 def make_mat(d, md, tag):
     name = f'{tag}_{md["name"]}'
     old = bpy.data.materials.get(name)
@@ -135,6 +503,8 @@ def make_mat(d, md, tag):
         bsdf.inputs['Base Color'].default_value = srgb_lin(c)
         bsdf.inputs['Roughness'].default_value = 0.06; bsdf.inputs['Metallic'].default_value = 0.0
         return m
+    if md.get('character') and base and '_HairColorR' in col and (im := load_img(d, base)):
+        return _hair(d, md, m, nt, bsdf, im)
     if base and '_HairColorR' in col and (im := load_img(d, base)):  # hair cards: grey strands tinted by hair colour
         n = nt.nodes.new('ShaderNodeTexImage'); n.image = im; n.location = (-800, 300)
         bw_ = nt.nodes.new('ShaderNodeRGBToBW'); bw_.location = (-550, 350)
@@ -153,7 +523,8 @@ def make_mat(d, md, tag):
         return m
     TINTED = ('Kefir_Solid', 'Kefir_City_Solid_Mask_Blend', 'Kefir_Decor_WindAnimated', 'Kefir_Decor_Seafront',
               'Kefir_Decor_Decal', 'Kefir_Decor_TrafficLights', 'Kefir_Character_Misc')
-    SEE_THROUGH = ('Kefir_Decor_Bush', 'Kefir_Decor_WindAnimated', 'Tile_GradientPaint', 'Kefir_Decor_Decal', 'Kefir_VFX')
+    SEE_THROUGH = ('Kefir_Decor_Bush', 'Kefir_Decor_WindAnimated', 'Tile_GradientPaint', 'Kefir_Decor_Decal', 'Kefir_VFX',
+                   'Kefir/Grass')  # FACT 12-20: grass cards rendered as black squares without their alpha
     if any(k in shader for k in ('Building_Decal_MaskSwitch', 'TransitionBillboard', 'StencilCleaner')):
         bsdf.inputs['Alpha'].default_value = 0.0  # drawn from data we don't export (masks / screen effects): hide, don't show grey cards
         return m
@@ -180,17 +551,7 @@ def make_mat(d, md, tag):
     elif col.get('_BaseColor') or col.get('_Color'):
         bsdf.inputs['Base Color'].default_value = srgb_lin(col.get('_BaseColor') or col.get('_Color'))
     nrm = t.get('_BumpMap') or t.get('_NormalMap')
-    if nrm and (im := load_img(d, nrm)):
-        im.colorspace_settings.name = 'Non-Color'
-        n = nt.nodes.new('ShaderNodeTexImage'); n.image = im; n.location = (-1000, -300)
-        n.image.alpha_mode = 'CHANNEL_PACKED'
-        # Rob Run normals are DXT5nm: X in alpha, Y in green, Z rebuilt
-        sp = nt.nodes.new('ShaderNodeSeparateColor'); sp.location = (-800, -400)
-        cb = nt.nodes.new('ShaderNodeCombineColor'); cb.location = (-550, -350)
-        nt.links.new(n.outputs['Color'], sp.inputs['Color'])
-        nt.links.new(n.outputs['Alpha'], cb.inputs[0]); nt.links.new(sp.outputs[1], cb.inputs[1]); cb.inputs[2].default_value = 1.0
-        nm = nt.nodes.new('ShaderNodeNormalMap'); nm.location = (-300, -300)
-        nt.links.new(cb.outputs['Color'], nm.inputs['Color']); nt.links.new(nm.outputs['Normal'], bsdf.inputs['Normal'])
+    if nrm: _bumps(d, md, nt, bsdf, nrm)
     msk = t.get('_MaskMap')
     if msk and (im := load_img(d, msk)):
         im.colorspace_settings.name = 'Non-Color'
@@ -211,7 +572,69 @@ def make_mat(d, md, tag):
             nt.links.new(inv.outputs[0], bsdf.inputs['Roughness'])
     if 'glass' in md['name'].lower() and not shader:  # no shader info (older exports, vehicles): guess by name
         bsdf.inputs['Transmission Weight'].default_value = 1.0; bsdf.inputs['Roughness'].default_value = 0.05
+    if is_foliage(shader, md['name']): foliage_shading(m)
     return m
+
+
+PLANT_WORDS = ('agave', 'yucca', 'palm', 'cactus', 'bush', 'tree', 'grass', 'flower', 'cypress', 'leaf', 'leaves',
+               'fern', 'plant', 'acacia', 'vine', 'ivy', 'hedge')
+
+
+def is_foliage(shader, name):
+    low = name.lower()
+    if 'bark' in low: return False
+    return ('Kefir_Decor_Bush' in shader or 'Kefir/Grass' in shader
+            or ('WindAnimated' in shader and any(w in low for w in PLANT_WORDS)))
+
+
+def foliage_shading(m):
+    """Game foliage is lit from both sides; in Cycles leaf undersides went black, most of all with sky light off.
+    Mix a translucent BSDF (same leaf colour) under the principled one, so leaves glow when lit from behind."""
+    nt = m.node_tree
+    if any(n.get('rr_foliage') for n in nt.nodes): return
+    bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED')
+    out = next(n for n in nt.nodes if n.type == 'OUTPUT_MATERIAL')
+    tr = nt.nodes.new('ShaderNodeBsdfTranslucent'); tr.location = (bsdf.location.x, bsdf.location.y - 650)
+    mix = nt.nodes.new('ShaderNodeMixShader'); mix.location = (bsdf.location.x + 300, bsdf.location.y); mix['rr_foliage'] = 1
+    mix.inputs['Fac'].default_value = 0.3; mix.label = 'Leaf translucency'
+    bl = bsdf.inputs['Base Color'].links
+    if bl: nt.links.new(bl[0].from_socket, tr.inputs['Color'])
+    else: tr.inputs['Color'].default_value = bsdf.inputs['Base Color'].default_value
+    if bsdf.inputs['Normal'].links: nt.links.new(bsdf.inputs['Normal'].links[0].from_socket, tr.inputs['Normal'])
+    nt.links.new(bsdf.outputs[0], mix.inputs[1]); nt.links.new(tr.outputs[0], mix.inputs[2])
+    al = bsdf.inputs['Alpha'].links
+    if al:  # keep the cut-out: transparent where the leaf texture is empty
+        tp = nt.nodes.new('ShaderNodeBsdfTransparent'); tp.location = (mix.location.x, mix.location.y - 250)
+        cut = nt.nodes.new('ShaderNodeMixShader'); cut.location = (mix.location.x + 250, mix.location.y)
+        nt.links.new(al[0].from_socket, cut.inputs['Fac'])
+        nt.links.new(tp.outputs[0], cut.inputs[1]); nt.links.new(mix.outputs[0], cut.inputs[2])
+        nt.links.new(cut.outputs[0], out.inputs['Surface'])
+    else:
+        nt.links.new(mix.outputs[0], out.inputs['Surface'])
+
+
+def flip_against_normals(me):
+    """Rob Run foliage cards carry 'puffy' normals from the bush centre; about half the cards face the other way.
+    Cycles shades a face whose normals point behind it black, so flip faces whose corner normals all disagree."""
+    if not me.has_custom_normals or not len(me.polygons): return 0
+    cn = np.empty(len(me.loops) * 3); me.corner_normals.foreach_get('vector', cn); cn = cn.reshape(-1, 3)
+    fn = np.empty(len(me.polygons) * 3); me.polygons.foreach_get('normal', fn); fn = fn.reshape(-1, 3)
+    lt = np.empty(len(me.polygons), int); me.polygons.foreach_get('loop_total', lt)
+    ls = np.empty(len(me.polygons), int); me.polygons.foreach_get('loop_start', ls)
+    pi = np.repeat(np.arange(len(lt)), lt)
+    neg = (cn * fn[pi]).sum(1) < 0
+    allneg = np.logical_and.reduceat(neg, ls) if len(ls) else neg[:0]
+    flip = np.nonzero(allneg)[0]
+    if not len(flip): return 0
+    vi = np.empty(len(me.loops), int); me.loops.foreach_get('vertex_index', vi)
+    key = {(int(pi[l]), int(vi[l])): tuple(cn[l]) for l in range(len(vi))}
+    import bmesh
+    bm = bmesh.new(); bm.from_mesh(me); bm.faces.ensure_lookup_table()
+    for i in flip: bm.faces[int(i)].normal_flip()
+    bm.to_mesh(me); bm.free()
+    vi = np.empty(len(me.loops), int); me.loops.foreach_get('vertex_index', vi)
+    me.normals_split_custom_set([key[(int(p), int(v))] for p, v in zip(pi, vi)])
+    return len(flip)
 
 def _brow_colours(mats):
     """Brows/lashes are grey cards tinted at run time; the export keeps the white default (= white brows).
@@ -224,12 +647,14 @@ def _brow_colours(mats):
         c = m.get('col', {})
         if '_HairColorR' in c and white(c) and any(w in m['name'].lower() for w in ('brow', 'lash')):
             for k in keys:
-                if k in c: c[k] = list(hair[k]) if hair and k in hair else [0.09, 0.06, 0.045, 1.0]
+                if k in c: c[k] = list(hair[k]) if hair and k in hair else [0.25, 0.18, 0.15, 1.0]  # what the game gives its own brows
 
 
 def build(d, tag):
     J = json.load(open(os.path.join(d, 'scene.json')))
     _brow_colours(J.get('mats', {}))
+    if 'character' in J:
+        for x in J.get('mats', {}).values(): x['character'] = True
     nodes = J['nodes']; byid = {n['id']: i for i, n in enumerate(nodes)}
     W = []
     for n in nodes:
@@ -276,6 +701,8 @@ def build(d, tag):
         if 'n' in A.files:
             nn = A['n'].astype(np.float64) @ C3.T
             me.normals_split_custom_set_from_vertices(nn.tolist())
+            try: flip_against_normals(me)
+            except Exception: traceback.print_exc()
         for mn in n.get('mats', []):
             try: mat = make_mat(d, J['mats'][mn], tag) if mn and mn in J['mats'] else None
             except Exception: traceback.print_exc(); mat = None  # one bad material must not stop the whole import
@@ -364,9 +791,11 @@ def rig(info, tag):
         # game meshes come in pieces split at texture seams: weld them so joints bend as one surface
         if 'head' not in ob.name.lower():  # heads keep lip and eyelid splits
             import bmesh
+            game = np.empty(len(ob.data.loops) * 3, np.float32); ob.data.corner_normals.foreach_get('vector', game)
+            ob.data.attributes.new('rr_n', 'FLOAT_VECTOR', 'CORNER').data.foreach_set('vector', game)
             bm = bmesh.new(); bm.from_mesh(ob.data)
             bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=0.0005)
-            bm.to_mesh(ob.data); bm.free()
+            _hard_edges(bm); bm.to_mesh(ob.data); bm.free()
             # stored normals differ per piece: they made lighting steps at seams
             if 'custom_normal' in ob.data.attributes:
                 ob.data.attributes.remove(ob.data.attributes['custom_normal'])
@@ -375,7 +804,7 @@ def rig(info, tag):
         if 'head' not in ob.name.lower():  # faces keep their shape; bodies get rounder joints
             cs = ob.modifiers.new('RR smooth', 'CORRECTIVE_SMOOTH')  # rounds elbows and knees
             cs.rest_source = 'ORCO'; cs.smooth_type = 'LENGTH_WEIGHTED'; cs.iterations = 6
-            cs.factor = 0.5; cs.use_only_smooth = True
+            cs.factor = 0.5; cs.use_only_smooth = False  # only what a bend changes: True melted clothes and dragged their texture into waves
             # leave open edges (neck, cuffs) where they are, or a gap opens to the next mesh
             import bmesh
             bm = bmesh.new(); bm.from_mesh(ob.data); edge = {v.index for v in bm.verts if v.is_boundary}
@@ -398,8 +827,30 @@ def rig(info, tag):
         ob.parent = ao; ob.parent_type = 'BONE'; ob.parent_bone = nodes[p]['name']
         bpy.context.view_layer.update()
         ob.matrix_world = mw
+    try: join_neck([ob for ob, *_ in sk])
+    except Exception: traceback.print_exc()
     unify_skin([ob for ob, *_ in sk])
     polish_skin([ob for ob, *_ in sk], [ob for ob, _ in info.get('attach', [])])
+    parts = [ob for ob, *_ in sk] + [ob for ob, _ in info.get('attach', [])]
+    for ob in parts: ob['rr part'] = 1  # an outfit swap replaces these and leaves the user's own objects alone
+    try: _lashes(parts)
+    except Exception: traceback.print_exc()
+    for ob in parts:
+        try:
+            if ob.type != 'MESH': continue
+            if 'head' in ob.name.lower() and ob.data.attributes.get('rr_eye'): make_eyes(ob)
+            elif 'hair' in ob.name.lower(): _loose_hairs(ob)
+        except Exception: traceback.print_exc()
+    for m in {m for ob in parts if ob.type == 'MESH' for m in ob.data.materials if m and m.use_nodes}:  # the picture solid view shows
+        N = m.node_tree.nodes; n = N.get('RR solid')
+        t = next((x for x in N if x.type == 'TEX_IMAGE' and x.image and 'BaseMap' in x.image.name), None)
+        if n: N.active = n
+        elif t and 'rr_hair' in m:
+            try:
+                h = list(m['rr_hair']); px = _pixels(t.image).copy()
+                px[..., :3] = _srgb(np.clip(_hair_px(px, (h[:3], h[3:6], h[6] > 0.5)), 0, 1)); _solid_node(m, m.name + ' solid', px, *t.image.size)
+            except Exception: traceback.print_exc()
+        elif t: N.active = t
     tidy_bones(ao)
     # the game turns the forearm twist bones with the hand; do the same here
     for side in 'RL':
@@ -409,56 +860,68 @@ def rig(info, tag):
             c.target, c.subtarget = ao, hand
             c.use_x, c.use_y, c.use_z = True, False, False
             c.owner_space = c.target_space = 'LOCAL'; c.mix_mode = 'ADD'; c.influence = 0.6
+    # solid view outlines every object: that drew a dark line where the head meets the body
+    for scr in bpy.data.screens:
+        for area in scr.areas:
+            for sp in area.spaces:
+                if sp.type == 'VIEW_3D': sp.shading.show_object_outline = False
     return ao
 
 
 
-def animate(info, ao, A):
-    """key the game clip onto the rig (pose bone basis per frame)"""
+def untwist(own, hand):
+    """The rig turns the forearm twist bone 60% with the hand. The game clip already holds that turn: take it out, or it counts twice."""
+    e = own.to_euler('XYZ'); e.x -= 0.6 * hand.to_euler('XYZ').x
+    M = e.to_matrix().to_4x4(); M.translation = own.translation; return M
+
+
+def clip_poses(info, A):
+    """Each frame of a game clip as {bone name: matrix in the rig's space}."""
     nodes, bw = info['nodes'], info['bw']
     tracks = {int(k): v for k, v in A['tracks'].items()}
-    idx = {nodes[k]['name']: k for k in bw}
-    bones = [b for b in ao.data.bones]  # parents come before children
-    sc = bpy.context.scene
-    if A['frames'] > 1:  # a single chosen frame leaves the scene's range alone
-        sc.render.fps = A['fps']; sc.frame_start = 1; sc.frame_end = A['frames']
-    ao.animation_data_create()
-    act = bpy.data.actions.new(A['name']); ao.animation_data.action = act
-    rest_local = {}
+    up, rest_local, order, done = {}, {}, [], set()
     for k in bw:
         p = nodes[k]['parent']
         while p >= 0 and p not in bw: p = nodes[p]['parent']
-        rest_local[k] = (bw[p].inverted() @ bw[k]) if p >= 0 else bw[k]
+        up[k] = p; rest_local[k] = (bw[p].inverted() @ bw[k]) if p >= 0 else bw[k]
+    def add(k):
+        if k in done: return
+        done.add(k)
+        if up[k] >= 0: add(up[k])
+        order.append(k)
+    for k in bw: add(k)
     for f in range(A['frames']):
-        world = {}
-        for b in bones:
-            k = idx.get(b.name)
-            if k is None: continue
-            p = nodes[k]['parent']
-            while p >= 0 and p not in bw: p = nodes[p]['parent']
+        world, out = {}, {}
+        for k in order:
             L = rest_local[k]
             if k in tracks:
-                pp, rr, ss = tracks[k][f]
-                lo, ro, so = L.decompose()
-                loc = Vector(pp) if pp else lo
-                rot = Quaternion((rr[3], rr[0], rr[1], rr[2])) if rr else ro
-                scl = Vector(ss) if ss else so
-                L = Matrix.LocRotScale(loc, rot, scl)
-            world[k] = (world[p] @ L) if p >= 0 and p in world else (bw[p] @ L if p >= 0 else L)
-        for b in bones:
-            k = idx.get(b.name)
-            if k is None or k not in world: continue
-            pb = ao.pose.bones[b.name]
-            M = u2b(world[k]); M = Matrix.LocRotScale(M.to_translation(), M.to_quaternion(), Vector((1, 1, 1)))
-            if b.parent:
-                kp = idx[b.parent.name]
-                Mp = u2b(world[kp]) if kp in world else b.parent.matrix_local
-                Mp = Matrix.LocRotScale(Mp.to_translation(), Mp.to_quaternion(), Vector((1, 1, 1)))
-                basis = (b.parent.matrix_local.inverted() @ b.matrix_local).inverted() @ Mp.inverted() @ M
-            else:
-                basis = b.matrix_local.inverted() @ M
-            pb.rotation_mode = 'QUATERNION'
-            pb.matrix_basis = basis
+                pp, rr, ss = tracks[k][f]; lo, ro, so = L.decompose()
+                L = Matrix.LocRotScale(Vector(pp) if pp else lo, Quaternion((rr[3], rr[0], rr[1], rr[2])) if rr else ro, Vector(ss) if ss else so)
+            world[k] = world[up[k]] @ L if up[k] >= 0 else L
+            M = u2b(world[k]); out[nodes[k]['name']] = Matrix.LocRotScale(M.to_translation(), M.to_quaternion(), Vector((1, 1, 1)))
+        yield out
+
+
+def clip_range(A):
+    if A['frames'] > 1:  # a single chosen frame leaves the scene's range alone
+        sc = bpy.context.scene; sc.render.fps = A['fps']; sc.frame_start = 1; sc.frame_end = A['frames']
+
+
+def animate(info, ao, A):
+    """key the game clip onto the rig (pose bone basis per frame)"""
+    clip_range(A); ao.animation_data_create()
+    act = bpy.data.actions.new(A['name']); ao.animation_data.action = act
+    for f, G in enumerate(clip_poses(info, A)):
+        B = {}
+        for b in ao.data.bones:
+            if b.name not in G: continue
+            p = b.parent; Mp = (G.get(p.name) or p.matrix_local) if p else None
+            B[b.name] = (p.matrix_local.inverted() @ b.matrix_local).inverted() @ Mp.inverted() @ G[b.name] if p else b.matrix_local.inverted() @ G[b.name]
+        for s in 'RL':
+            tw = ao.pose.bones.get(s + '_armTwist_jnt')
+            if tw and tw.name in B and 'RR twist' in tw.constraints: B[tw.name] = untwist(B[tw.name], B[s + '_arm_3_jnt'])
+        for n, M in B.items():
+            pb = ao.pose.bones[n]; pb.rotation_mode = 'QUATERNION'; pb.matrix_basis = M
             if A['frames'] > 1:
                 pb.keyframe_insert('location', frame=f + 1); pb.keyframe_insert('rotation_quaternion', frame=f + 1)
     return act
@@ -468,54 +931,326 @@ def _lin(c):
     return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
 
 
+def _rim(me):
+    """vertices on open edges"""
+    n = {}
+    for p in me.polygons:
+        for k in p.edge_keys: n[k] = n.get(k, 0) + 1
+    return {v for k, c in n.items() if c == 1 for v in k}
+
+
+def _hard_edges(bm, angle=0.7):
+    """Edges the game shades hard (collars, pouches, badges) stay crisp when the mesh is subdivided for the render."""
+    n = bm.loops.layers.float_vector['rr_n']; crease = bm.edges.layers.float.get('crease_edge') or bm.edges.layers.float.new('crease_edge')
+    for e in bm.edges:
+        if len(e.link_loops) != 2: continue
+        a, b = e.link_loops; a2, b2 = a.link_loop_next, b.link_loop_next
+        if a.vert is b.vert: pairs = ((a, b), (a2, b2))
+        else: pairs = ((a, b2), (a2, b))
+        if all(x[n].angle(y[n], 0) > angle for x, y in pairs): e.smooth = False; e[crease] = 0.7
+    bm.loops.layers.float_vector.remove(n)
+
+
+def _weights(o, v):
+    nm = {g.index: g.name for g in o.vertex_groups}
+    return {nm[g.group]: g.weight for g in v.groups if g.group in nm and g.weight > 0 and not nm[g.group].startswith('RR')}
+
+
+def _fix_mouth(o):
+    """FACT: heads 1, 5, 6, 7 and 8 have the inside of the mouth partly on the neck bone (up to 49%): it stayed behind and
+    showed through the lips when the head turned. Hand that share to the head bone."""
+    ao = o.parent; B = ao.data.bones if ao and ao.type == 'ARMATURE' else {}
+    lip, neck, head = (B.get(n) for n in ('M_lipsDn_jnt', 'M_neck_jnt', 'M_head_1_jnt'))
+    a, b = o.vertex_groups.get('M_neck_jnt'), o.vertex_groups.get('M_head_1_jnt')
+    if not (lip and neck and head and a and b): return
+    M = ao.matrix_world.inverted() @ o.matrix_world; front = (lip.head_local.y + head.head_local.y) / 2
+    for v in o.data.vertices:
+        w = next((g.weight for g in v.groups if g.group == a.index), 0); p = M @ v.co
+        if w > 0 and p.z > lip.head_local.z - 0.02 and p.y < front: a.remove([v.index]); b.add([v.index], w, 'ADD')
+
+
+def _weld_seams(o):
+    """Heads come split along texture seams. Weld those, but never lips or eyelids (they touch, yet move apart)."""
+    import bmesh
+    me = o.data; spot = {}; vn = {}
+    for p in me.polygons:
+        for v in p.vertices: vn[v] = vn.get(v, Vector()) + p.normal * p.area
+    for v in vn: spot.setdefault(tuple(round(c, 5) for c in me.vertices[v].co), []).append(v)
+    into = {}
+    for g in spot.values():
+        for k, a in enumerate(g):
+            if a in into: continue
+            wa = _weights(o, me.vertices[a])
+            if any(k in n for n in wa for k in ('lips', 'eye', 'tongue', 'jaw')): continue
+            for b in g[k + 1:]:
+                wb = _weights(o, me.vertices[b])
+                if b not in into and vn[a].angle(vn[b], 3) < 0.8 and sum(abs(wa.get(n, 0) - wb.get(n, 0)) for n in {*wa, *wb}) < 0.1: into[b] = a
+    bm = bmesh.new(); bm.from_mesh(me); bm.verts.ensure_lookup_table()
+    bmesh.ops.weld_verts(bm, targetmap={bm.verts[b]: bm.verts[a] for b, a in into.items()})
+    bm.to_mesh(me); bm.free()
+    if 'custom_normal' in me.attributes: me.attributes.remove(me.attributes['custom_normal'])
+    me.shade_smooth()
+
+
+def _neck_nodes():
+    """Last modifier: the normals were worked out with the neighbour's first faces in place; keep them, drop the faces."""
+    g = bpy.data.node_groups.get('RR neck')
+    if g: return g
+    g = bpy.data.node_groups.new('RR neck', 'GeometryNodeTree'); N, K = g.nodes, g.links
+    try:
+        sn = N.new('GeometryNodeSetMeshNormal')  # Blender 4.5 and newer
+        sn.mode = 'FREE'; sn.domain = 'POINT'
+    except Exception:
+        bpy.data.node_groups.remove(g); return None
+    g.is_modifier = True
+    for io in ('INPUT', 'OUTPUT'): g.interface.new_socket('Geometry', in_out=io, socket_type='NodeSocketGeometry')
+    a, z = N.new('NodeGroupInput'), N.new('NodeGroupOutput')
+    st = N.new('GeometryNodeStoreNamedAttribute'); st.data_type = 'FLOAT_VECTOR'; st.domain = 'POINT'; st.inputs['Name'].default_value = 'rr_normal'
+    nn = N.new('GeometryNodeInputNormal')
+    def named(tp, name):
+        n = N.new('GeometryNodeInputNamedAttribute'); n.data_type = tp; n.inputs['Name'].default_value = name; return n.outputs['Attribute']
+    de = N.new('GeometryNodeDeleteGeometry'); de.domain = 'FACE'
+    K.new(a.outputs[0], st.inputs['Geometry']); K.new(nn.outputs[0], next(x for x in st.inputs if x.type == 'VECTOR' and x.enabled))
+    K.new(st.outputs[0], de.inputs['Geometry']); K.new(named('BOOLEAN', 'rr_ghost'), de.inputs['Selection'])
+    K.new(de.outputs[0], sn.inputs[0]); K.new(named('FLOAT_VECTOR', 'rr_normal'), next(x for x in sn.inputs if x.type == 'VECTOR' and x.enabled))
+    K.new(sn.outputs[0], z.inputs[0])
+    for i, n in enumerate((a, nn, st, de, sn, z)): n.location = (i * 220, 0)
+    return g
+
+
+def join_neck(meshes, tol=0.003, reach=0.045):
+    """Head and body are separate meshes that meet at the neck. Give both edges the same place, weights and shading, and
+    mark the skin around the join ('rr_neck', 1 at the join) so the materials can agree there: no line at the neck, in any
+    pose. 'rr_eye' marks the eyeballs, which are not skin. Returns the number of joined points."""
+    from mathutils import kdtree
+    import bmesh, heapq
+    cards = ('brow', 'lash', 'beard', 'hair')
+    use = [o for o in meshes if o.type == 'MESH' and not any(k in o.name.lower() for k in cards)]
+    heads = [o for o in use if 'head' in o.name.lower()]; bodies = [o for o in use if o not in heads]
+    for o in heads:
+        _fix_mouth(o); _weld_seams(o)
+        eye = {g.index for g in o.vertex_groups if 'eye_jnt' in g.name}
+        at = o.data.attributes.new('rr_eye', 'FLOAT', 'POINT')
+        for v in o.data.vertices: at.data[v.index].value = float(sum(g.weight for g in v.groups if g.group in eye) > 0.5)
+    pts = [(o, i) for o in heads for i in _rim(o.data)]
+    if not pts or not bodies: return 0
+    W = lambda o, i: o.matrix_world @ o.data.vertices[i].co
+    kd = kdtree.KDTree(len(pts))
+    for k, (o, i) in enumerate(pts): kd.insert(W(o, i), k)
+    kd.balance()
+    vn = {}
+    for o in use:
+        R = o.matrix_world.to_3x3().normalized(); vn[o] = {}
+        for p in o.data.polygons:
+            for v in p.vertices: vn[o][v] = vn[o].get(v, Vector()) + R @ p.normal * p.area
+    pairs = {}  # (head, body) -> {head vertex: body vertex}
+    for b in bodies:
+        iw = b.matrix_world.inverted()
+        for i in _rim(b.data):
+            co, k, d = kd.find(W(b, i)); h, hv = pts[k]
+            if d > tol or vn[h][hv].dot(vn[b].get(i, Vector())) <= 0 or hv in pairs.get((h, b), {}): continue  # < 0: inside layer of a collar
+            pairs.setdefault((h, b), {})[hv] = i
+            b.data.vertices[i].co = iw @ co
+            for g in list(b.data.vertices[i].groups):
+                if not b.vertex_groups[g.group].name.startswith('RR'): b.vertex_groups[g.group].remove([i])
+            for n, w in _weights(h, h.data.vertices[hv]).items(): (b.vertex_groups.get(n) or b.vertex_groups.new(name=n)).add([i], w, 'REPLACE')
+    if not pairs: return 0
+    nodes = _neck_nodes(); seam = {}; ghosts = {}
+    for (h, b), m in pairs.items():
+        seam.setdefault(h, set()).update(m); seam.setdefault(b, set()).update(m.values())
+        for src, dst, mp in ((b, h, {y: x for x, y in m.items()}), (h, b, m)):
+            M = dst.matrix_world.inverted() @ src.matrix_world; me = src.data
+            faces = [tuple(p.vertices) for p in me.polygons if any(v in mp for v in p.vertices)]
+            extra = {v: (M @ me.vertices[v].co, _weights(src, me.vertices[v])) for f in faces for v in f if v not in mp}
+            ghosts.setdefault(dst, []).append((faces, mp, extra))
+    for o, near in seam.items():  # joint smoothing would move one side only
+        vg = o.vertex_groups.get('RR smooth')
+        if vg: vg.remove(list({v for p in o.data.polygons if any(i in near for i in p.vertices) for v in p.vertices}))
+    if nodes:
+        for o, parts in ghosts.items():
+            me = o.data; me.attributes.new('rr_ghost', 'BOOLEAN', 'FACE')
+            bm = bmesh.new(); bm.from_mesh(me); bm.verts.ensure_lookup_table()
+            dl, gl = bm.verts.layers.deform.verify(), bm.faces.layers.bool['rr_ghost']
+            old = list(bm.verts)
+            for faces, mp, extra in parts:
+                nv = {}
+                for v, (co, w) in extra.items():
+                    nv[v] = bm.verts.new(co)
+                    for n, x in w.items(): nv[v][dl][(o.vertex_groups.get(n) or o.vertex_groups.new(name=n)).index] = x
+                for f in faces:
+                    try: q = bm.faces.new([old[mp[v]] if v in mp else nv[v] for v in f])
+                    except ValueError: continue
+                    q.smooth = True; q[gl] = True
+            bm.to_mesh(me); bm.free()
+            o.modifiers.new('RR neck', 'NODES').node_group = nodes
+    for o, near in seam.items():
+        # distance from the join, walked along the surface so clothes near the neck stay out
+        me = o.data; link = {}; dist = {i: 0.0 for i in near}; q = [(0.0, i) for i in near]
+        for e in me.edges:
+            a, b = e.vertices; L = (me.vertices[a].co - me.vertices[b].co).length; link.setdefault(a, []).append((b, L)); link.setdefault(b, []).append((a, L))
+        while q:
+            d, i = heapq.heappop(q)
+            if d > dist[i]: continue
+            for j, L in link.get(i, ()):
+                if d + L < reach and d + L < dist.get(j, 9): dist[j] = d + L; heapq.heappush(q, (d + L, j))
+        at = me.attributes.new('rr_neck', 'FLOAT', 'POINT')
+        for i, d in dist.items(): at.data[i].value = 1.0 - d / reach
+    return sum(len(m) for m in pairs.values())
+
+
+def _attr(nt, name):
+    n = nt.nodes.new('ShaderNodeAttribute'); n.attribute_name = name; n.label = name
+    return n.outputs['Fac']
+
+
+def _shade(nt, bsdf, mask, amount, mas=False):
+    """The game's own shadow map (blue of _MSA, green of _MAS) on the base colour."""
+    bc = bsdf.inputs['Base Color']
+    if not bc.links or nt.nodes.get('RR shade'): return
+    sp = nt.nodes.new('ShaderNodeSeparateColor'); nt.links.new(mask.outputs['Color'], sp.inputs[0])
+    cc = nt.nodes.new('ShaderNodeCombineColor')
+    for i in range(3): nt.links.new(sp.outputs[1 if mas else 2], cc.inputs[i])
+    mul = nt.nodes.new('ShaderNodeMix'); mul.name = 'RR shade'; mul.label = 'Shadow map'; mul.data_type = 'RGBA'; mul.blend_type = 'MULTIPLY'; mul.inputs['Factor'].default_value = amount
+    nt.links.new(bc.links[0].from_socket, mul.inputs[6]); nt.links.new(cc.outputs[0], mul.inputs[7]); nt.links.new(mul.outputs[2], bc)
+
+
+SHADE = 0.5  # how much of the shadow map ends up in the colour
+
+
+def _lin_a(a):
+    return np.where(a <= 0.04045, a / 12.92, ((a + 0.055) / 1.055) ** 2.4)
+
+
+def _ramp(x, a, b):
+    return np.clip((x - a) / (b - a), 0, 1)
+
+
+def _skin_gate(lin, al):
+    """How much of each pixel is skin. The mask alone also covers cloth at cuffs and collars, teeth and eyes."""
+    r, g, b = (lin[..., i] for i in range(3)); q = g / np.maximum(r, 1e-5); w = b / np.maximum(g, 1e-5)
+    return _ramp(al, 0.3, 0.6) * _ramp(q, 0.2, 0.32) * (1 - _ramp(q, 0.92, 0.98)) * _ramp(w, 0.35, 0.5)  # last one: yellow and orange cloth
+
+
+def _join_tone(m, meshes, lin, gate):
+    """Skin colour of this texture right at the neck join."""
+    h, w = lin.shape[:2]; got = []
+    for ob in meshes:
+        me = ob.data; at = me.attributes.get('rr_neck'); gh = me.attributes.get('rr_ghost')
+        if not at or not me.uv_layers.active or m not in list(me.materials): continue
+        uv = me.uv_layers.active.data; si = {i for i, x in enumerate(me.materials) if x == m}
+        for p in me.polygons:
+            if p.material_index not in si or (gh and gh.data[p.index].value) or max(at.data[v].value for v in p.vertices) < 0.7: continue
+            u = sum((uv[i].uv for i in p.loop_indices), Vector((0, 0))) / len(p.loop_indices)
+            y, x = int(u[1] * h) % h, int(u[0] * w) % w
+            if gate[y, x] > 0.5: got.append(lin[y, x])
+    return np.median(got, axis=0) if len(got) > 5 else None
+
+
 def unify_skin(meshes):
-    """One skin tone for all skin (MSA alpha = skin mask), like the game: texture pieces differ slightly."""
+    """Bring the body's skin to the tone of the head and keep what is painted in the texture (lips, blush, shading)."""
     mats = {m for ob in meshes for m in ob.data.materials
             if m and m.use_nodes and any(k in m.name.lower() for k in ('body', 'head', 'naked'))}
-    tone = None
-    for m in sorted(mats, key=lambda m: 'head' not in m.name.lower()):
-        imgs = {k: next((n.image for n in m.node_tree.nodes if n.type == 'TEX_IMAGE' and n.image
-                         and k in n.image.name), None) for k in ('BaseMap', 'MSA')}
-        if not all(imgs.values()): continue
-        b, k = imgs['BaseMap'], imgs['MSA']
-        px, mk = b.pixels[:], k.pixels[:]
-        bw, bh, kw, kh = b.size[0], b.size[1], k.size[0], k.size[1]
-        acc, n = [0.0, 0.0, 0.0], 0
-        for y in range(0, bh, 8):
-            for x in range(0, bw, 8):
-                if mk[((y * kh // bh) * kw + x * kw // bw) * 4 + 3] > 0.5:
-                    i = (y * bw + x) * 4; acc = [acc[c] + px[i + c] for c in range(3)]; n += 1
-        if n: tone = [_lin(v / n) for v in acc]; break
-    if not tone: return
-    L0 = max(0.2126 * tone[0] + 0.7152 * tone[1] + 0.0722 * tone[2], 1e-3)
+    pic = lambda m, k: next((n for n in m.node_tree.nodes if n.type == 'TEX_IMAGE' and n.image and k in n.image.name), None)
+    # FACT: the game paints head and body so that they already meet in colour at the neck: that is the reference
+    mean, join = {}, {}
     for m in mats:
-        nt = m.node_tree; N = nt.nodes
-        bsdf = next((n for n in N if n.type == 'BSDF_PRINCIPLED'), None)
-        msa = next((n for n in N if n.type == 'TEX_IMAGE' and n.image and 'MSA' in n.image.name), None)
-        if not bsdf or not msa or not bsdf.inputs['Base Color'].links or N.get('RR skin'): continue
-        src = bsdf.inputs['Base Color'].links[0].from_socket
-        bw = N.new('ShaderNodeRGBToBW'); nt.links.new(src, bw.inputs[0])
-        ma = N.new('ShaderNodeMath'); ma.operation = 'MULTIPLY_ADD'
-        nt.links.new(bw.outputs[0], ma.inputs[0]); ma.inputs[1].default_value = 0.2 / L0; ma.inputs[2].default_value = 0.8
-        cc = N.new('ShaderNodeCombineColor')
-        for i in range(3): nt.links.new(ma.outputs[0], cc.inputs[i])
-        rgb = N.new('ShaderNodeRGB'); rgb.outputs[0].default_value = (*tone, 1)
-        mul = N.new('ShaderNodeMix'); mul.data_type = 'RGBA'; mul.blend_type = 'MULTIPLY'; mul.inputs['Factor'].default_value = 1
-        nt.links.new(rgb.outputs[0], mul.inputs[6]); nt.links.new(cc.outputs[0], mul.inputs[7])
-        mr = N.new('ShaderNodeMapRange'); mr.inputs['From Min'].default_value = 0.3; mr.inputs['From Max'].default_value = 0.6
-        nt.links.new(msa.outputs['Alpha'], mr.inputs['Value'])
-        # only skin-coloured pixels: the mask also covers fabric fibres at cuffs and collars
-        sep = N.new('ShaderNodeSeparateColor'); nt.links.new(src, sep.inputs[0])
-        div = N.new('ShaderNodeMath'); div.operation = 'DIVIDE'
-        nt.links.new(sep.outputs[1], div.inputs[0]); nt.links.new(sep.outputs[0], div.inputs[1])
-        gate = N.new('ShaderNodeMapRange'); gate.name = 'RR skin gate'
-        gate.inputs['From Min'].default_value = 0.2; gate.inputs['From Max'].default_value = 0.32
-        nt.links.new(div.outputs[0], gate.inputs['Value'])
-        both = N.new('ShaderNodeMath'); both.operation = 'MULTIPLY'
-        nt.links.new(mr.outputs[0], both.inputs[0]); nt.links.new(gate.outputs[0], both.inputs[1])
-        mix = N.new('ShaderNodeMix'); mix.name = 'RR skin'; mix.data_type = 'RGBA'
-        nt.links.new(both.outputs[0], mix.inputs['Factor']); nt.links.new(src, mix.inputs[6]); nt.links.new(mul.outputs[2], mix.inputs[7])
-        nt.links.new(mix.outputs[2], bsdf.inputs['Base Color'])
+        b, k = pic(m, 'BaseMap'), pic(m, 'MSA')
+        if not b or not k: continue
+        px, mk = _pixels(b.image), _pixels(k.image); h, w = px.shape[:2]
+        lin = _lin_a(px[::2, ::2, :3]); al = mk[np.arange(0, h, 2) * mk.shape[0] // h][:, np.arange(0, w, 2) * mk.shape[1] // w, 3]
+        g = _skin_gate(lin, al)
+        if (g > 0.5).sum() > 50: mean[m] = np.median(lin[g > 0.5], axis=0); join[m] = _join_tone(m, meshes, lin, g)
+    if not mean: return
+    first = min(mean, key=lambda m: ('head' not in m.name.lower(), m.name))
+    tone = [float(v) for v in (join[first] if join[first] is not None else mean[first])]
+    for m in mats:
+        nt = m.node_tree; N = nt.nodes; K = nt.links
+        bsdf = next((n for n in N if n.type == 'BSDF_PRINCIPLED'), None); msa = pic(m, 'MSA')
+        if not bsdf or not msa or not bsdf.inputs['Base Color'].links or N.get('RR skin') or m not in mean: continue
+        head = 'head' in m.name.lower(); keep = 1.0 if head else 0.55  # hands are painted much darker than the face on some bodies
+        fit = [1.0] * 3 if join[m] is None else [t / max(float(v), 1e-4) for t, v in zip(tone, join[m])]
+        raw = bsdf.inputs['Base Color'].links[0].from_socket
+        _shade(nt, bsdf, msa, SHADE); src = bsdf.inputs['Base Color'].links[0].from_socket
+        def mix(kind, f, a, b, **kw):
+            n = N.new('ShaderNodeMix'); n.data_type = 'RGBA'; n.blend_type = kind
+            for sock, v in ((n.inputs['Factor'], f), (n.inputs[6], a), (n.inputs[7], b)):
+                if isinstance(v, bpy.types.NodeSocket): K.new(v, sock)
+                else: sock.default_value = v
+            return n
+        fitted = N.new('ShaderNodeVectorMath'); fitted.operation = 'MULTIPLY'; K.new(raw, fitted.inputs[0]); fitted.inputs[1].default_value = fit
+        rgb = N.new('ShaderNodeRGB'); rgb.outputs[0].default_value = (*tone, 1); rgb.label = 'Skin tone'
+        own = mix('MIX', keep, rgb.outputs[0], fitted.outputs[0])
+        dark = N['RR shade']; dark2 = mix('MULTIPLY', SHADE, own.outputs[2], dark.inputs[7].links[0].from_socket)
+        neck = _attr(nt, 'rr_neck')
+        even = mix('MIX', neck, dark2.outputs[2], rgb.outputs[0])  # the same colour on both sides of the neck join
+        # only skin-coloured pixels: see _skin_gate
+        sep = N.new('ShaderNodeSeparateColor'); K.new(raw, sep.inputs[0])
+        def ramp(sock, a, b, down=False):
+            r = N.new('ShaderNodeMapRange'); r.inputs['From Min'].default_value = a; r.inputs['From Max'].default_value = b
+            if down: r.inputs['To Min'].default_value = 1.0; r.inputs['To Max'].default_value = 0.0
+            K.new(sock, r.inputs['Value']); return r.outputs[0]
+        def math(op, a, b):
+            n = N.new('ShaderNodeMath'); n.operation = op
+            for sock, v in zip(n.inputs, (a, b)):
+                if isinstance(v, bpy.types.NodeSocket): K.new(v, sock)
+                else: sock.default_value = v
+            return n.outputs[0]
+        q = math('DIVIDE', sep.outputs[1], sep.outputs[0]); w = math('DIVIDE', sep.outputs[2], sep.outputs[1])
+        fac = ramp(msa.outputs['Alpha'], 0.3, 0.6)
+        for x in (ramp(q, 0.2, 0.32), ramp(q, 0.92, 0.98, True), ramp(w, 0.35, 0.5), math('SUBTRACT', 1.0, _attr(nt, 'rr_eye'))): fac = math('MULTIPLY', fac, x)
+        out = mix('MIX', fac, src, even.outputs[2]); out.name = 'RR skin'
+        K.new(out.outputs[2], bsdf.inputs['Base Color'])
+        try: _solid_skin(m, raw.node.image if raw.node.type == 'TEX_IMAGE' else None, msa.image, tone, fit, keep, meshes)
+        except Exception: traceback.print_exc()
+
+
+def _solid_node(m, name, px, w, h):
+    """Solid view shows the active image as it is, without the material: give it one with the colours already right."""
+    img = bpy.data.images.new(name, w, h, alpha=True); img.pixels.foreach_set(px.astype(np.float32).ravel()); img.update(); img.pack()
+    n = m.node_tree.nodes.new('ShaderNodeTexImage'); n.image = img; n.name = 'RR solid'; n.label = 'Solid view only'; n.location = (-1300, 700)
+    m.node_tree.nodes.active = n
+
+
+def _pixels(img):
+    a = np.empty(img.size[0] * img.size[1] * 4, np.float32); img.pixels.foreach_get(a); return a.reshape(img.size[1], img.size[0], 4)
+
+
+def _srgb(a):
+    return np.where(a <= 0.0031308, a * 12.92, 1.055 * np.maximum(a, 1e-9) ** (1 / 2.4) - 0.055)
+
+
+def _solid_skin(m, base, msa, tone, fit, keep, meshes):
+    """The skin material of unify_skin worked out per pixel."""
+    if base is None or m.node_tree.nodes.get('RR solid'): return
+    px = _pixels(base).copy(); h, w = px.shape[:2]; mk = _pixels(msa)
+    mk = mk[np.arange(h) * mk.shape[0] // h][:, np.arange(w) * mk.shape[1] // w]; al = mk[..., 3]
+    neck, eye = np.zeros((h, w), np.float32), np.zeros((h, w), np.float32)
+    for ob in meshes:  # paint the marks of the mesh into the texture's layout
+        me = ob.data; slots = [i for i, x in enumerate(me.materials) if x == m]
+        if not slots or not me.uv_layers.active: continue
+        uv = me.uv_layers.active.data; ghost = me.attributes.get('rr_ghost')
+        for out, at in ((neck, me.attributes.get('rr_neck')), (eye, me.attributes.get('rr_eye'))):
+            if not at: continue
+            me.calc_loop_triangles()
+            for t in me.loop_triangles:
+                if t.material_index not in slots or (ghost and ghost.data[t.polygon_index].value): continue
+                v = [at.data[i].value for i in t.vertices]
+                if max(v) <= 0: continue
+                (ax, ay), (bx, by), (cx, cy) = [(uv[l].uv[0] * w - 0.5, uv[l].uv[1] * h - 0.5) for l in t.loops]
+                x0, x1 = max(int(min(ax, bx, cx)) - 3, 0), min(int(max(ax, bx, cx)) + 4, w); y0, y1 = max(int(min(ay, by, cy)) - 3, 0), min(int(max(ay, by, cy)) + 4, h)
+                d = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
+                if x1 <= x0 or y1 <= y0 or abs(d) < 1e-6: continue
+                X, Y = np.meshgrid(np.arange(x0, x1), np.arange(y0, y1))
+                a = ((by - cy) * (X - cx) + (cx - bx) * (Y - cy)) / d; b = ((cy - ay) * (X - cx) + (ax - cx) * (Y - cy)) / d; c = 1 - a - b
+                edge = 3 * max(((ax - bx) ** 2 + (ay - by) ** 2), ((bx - cx) ** 2 + (by - cy) ** 2), ((cx - ax) ** 2 + (cy - ay) ** 2)) ** 0.5 / abs(d)
+                inside = np.minimum(np.minimum(a, b), c) >= -edge  # three pixels over the edge
+                val = np.clip(a * v[0] + b * v[1] + c * v[2], 0, 1) * inside
+                out[y0:y1, x0:x1] = np.maximum(out[y0:y1, x0:x1], val)
+    raw = _lin_a(px[..., :3]); skin = (_skin_gate(raw, al) * (1 - eye))[..., None]
+    ao = 1 - SHADE + SHADE * mk[..., 2:3]; lin = raw * ao; tone = np.array(tone, np.float32)
+    own = (tone + (raw * np.array(fit, np.float32) - tone) * keep) * ao; own = own + (tone - own) * neck[..., None]
+    px[..., :3] = _srgb(np.clip(lin + (own - lin) * skin, 0, 1)); px[..., 3] = 1.0
+    _solid_node(m, m.name + ' solid', px, w, h)
 
 
 def _skin_guard(img, grow=4):
@@ -535,6 +1270,117 @@ def _skin_guard(img, grow=4):
     o = np.ones((h, w, 4), np.float32); o[:, :, :3] = g[:, :, None]
     out.pixels.foreach_set(o.ravel()); out.update(); out.pack()
     return out
+
+
+def _cell(ob, m):
+    """How many 1.2 mm cells fit across the skin texture of this mesh."""
+    me = ob.data; lay = me.uv_layers.active; slots = {i for i, x in enumerate(me.materials) if x == m}
+    if not lay: return 0
+    me.calc_loop_triangles(); r = []
+    for t in me.loop_triangles:
+        if t.material_index not in slots: continue
+        a, b, c = (lay.data[i].uv for i in t.loops); uv = abs((b - a).cross(c - a)) / 2
+        if uv > 1e-9: r.append((t.area / uv) ** 0.5)
+    return float(np.median(r)) / 0.0012 if r else 0
+
+
+SKIN_TILE = 0.030  # the skin detail picture covers 30 mm
+
+
+def _skin_heights(w=1024, seed=5):
+    """Three stacked height maps in one picture, the way scanned skin is split: red = pores, green = the net of fine lines
+    between them, blue = micro grain. It repeats without a seam. Made here, not taken from anywhere."""
+    im = bpy.data.images.get('RR skin detail')
+    if im and tuple(im.size) == (w, w): return im
+    rng = np.random.default_rng(seed); y, x = np.mgrid[0:w, 0:w].astype(np.float32); mm = w / (SKIN_TILE * 1000)
+    fx = np.fft.fftfreq(w)[None, :] * w; fy = np.fft.fftfreq(w)[:, None] * w; fr = np.sqrt(fx * fx + fy * fy)
+    def band(lo, hi):  # noise between two sizes, in repeats per tile
+        f = np.fft.fft2(rng.standard_normal((w, w))) * np.exp(-(fr / hi) ** 2) * (1 - np.exp(-(fr / lo) ** 2)); n = np.fft.ifft2(f).real; return (n / n.std()).astype(np.float32)
+    wx, wy = band(3, 14) * mm * .22, band(3, 14) * mm * .22  # bends the net, so no straight cells
+    def net(cells):  # distance to the nearest cell border
+        c = w / cells; jx, jy = rng.random((cells, cells)), rng.random((cells, cells)); X, Y = (x + wx) / c, (y + wy) / c; gx, gy = np.floor(X).astype(int), np.floor(Y).astype(int)
+        f1 = np.full((w, w), 9., np.float32); f2 = f1.copy()
+        for a in (-1, 0, 1):
+            for b in (-1, 0, 1):
+                q, r = (gx + a) % cells, (gy + b) % cells; d = np.sqrt((gx + a + .1 + .8 * jx[r, q] - X) ** 2 + (gy + b + .1 + .8 * jy[r, q] - Y) ** 2).astype(np.float32)
+                f2 = np.where(d < f1, f1, np.minimum(f2, d)); f1 = np.minimum(f1, d)
+        return f2 - f1
+    big, small = net(26), net(58)
+    lines = 1 - .62 * np.exp(-(big / .13) ** 2) * (.6 + .4 * np.clip(band(4, 10) * .5 + .5, 0, 1)) - .38 * np.exp(-(small / .16) ** 2)
+    pores = np.ones((w, w), np.float32); n = 40; c = w / n
+    for r in range(n):
+        for q in range(n):
+            if rng.random() < .16: continue
+            px, py = (q + rng.uniform(.12, .88)) * c, (r + rng.uniform(.12, .88)) * c; rad = mm * rng.uniform(.08, .19); el = rng.uniform(1, 1.7); an = rng.uniform(0, 3.14); k = int(rad * 5) + 2
+            iy, ix = np.mgrid[int(py) - k:int(py) + k + 1, int(px) - k:int(px) + k + 1]; dx, dy = ix - px, iy - py; u, v = dx * np.cos(an) + dy * np.sin(an), -dx * np.sin(an) + dy * np.cos(an)
+            d = np.sqrt((u / el) ** 2 + v ** 2) / rad; p = 1 - (.18 + .72 * rng.random() ** 1.8) * np.exp(-d ** 2); t = (iy % w, ix % w); pores[t] = np.minimum(pores[t], p)
+    grain = np.clip(.5 + .17 * band(90, 260), 0, 1)
+    out = np.ones((w, w, 4), np.float32); out[..., 0], out[..., 1], out[..., 2] = pores, np.clip(lines, 0, 1), grain
+    im = bpy.data.images.new('RR skin detail', w, w, alpha=False); im.colorspace_settings.name = 'Non-Color'; im.pixels.foreach_set(out.ravel()); im.update(); im.pack()
+    return im
+
+
+PORES = (  # (bone name part, reach in metres, amount): where pores show on a face
+    ('nose', .020, .75), ('cheek', .030, .45), ('forehead', .035, .35), ('eyebrow', .022, .25), ('jaw', .030, .20),
+    ('eyelid', .013, -1.1), ('lips', .011, -1.1), ('eye_jnt', .014, -.7))
+
+
+def _pore_map(ob):
+    """'rr_pore' on the skin points: 1 = open pores (nose, cheeks, forehead), 0 = none (eyelids, lips)."""
+    me = ob.data
+    if me.attributes.get('rr_pore'): return
+    out = np.full(len(me.vertices), .38, np.float32); rig = ob.parent
+    if 'head' in ob.name.lower() and rig and rig.type == 'ARMATURE':
+        co = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get('co', co); co = co.reshape(-1, 3); M = np.array(rig.matrix_world.inverted() @ ob.matrix_world); co = co @ M[:3, :3].T + M[:3, 3]
+        for word, reach, amount in PORES:
+            near = np.zeros(len(co), np.float32)
+            for b in rig.data.bones:
+                if word in b.name.lower() and b.name.endswith('_jnt'): near = np.maximum(near, np.exp(-((co - np.array(b.head_local)) ** 2).sum(1) / reach ** 2))
+            out += near * amount
+    me.attributes.new('rr_pore', 'FLOAT', 'POINT').data.foreach_set('value', np.clip(out, 0, 1))
+
+
+def _skin_layers(ob, m, nt, bsdf, skin, neck, eye, nm):
+    """Stacked skin detail: pores, fine lines and grain as heights, strongest where a face has them; pores block the shine;
+    a thin oily layer lies over the soft one; the colour is a little uneven. All of it ends just before the neck join."""
+    N, K = nt.nodes, nt.links; M, V, scale, mix, step = _node_kit(nt)
+    size = _cell(ob, m) * 0.0012 / SKIN_TILE
+    if not size: return
+    for o in {ob, *(o for o in bpy.data.objects if o.type == 'MESH' and m.name in o.data.materials)}: _pore_map(o)
+    def knob(label, v):
+        n = N.new('ShaderNodeValue'); n.name = 'RR ' + label; n.label = label.capitalize(); n.outputs[0].default_value = v; return n.outputs[0]
+    amount, oil = knob('skin detail', 1.0), knob('skin shine', 1.0)
+    uv = N.new('ShaderNodeUVMap'); img = _skin_heights()
+    def tex(k, turn, shift):
+        mp = N.new('ShaderNodeMapping'); mp.inputs['Scale'].default_value = (size * k, size * k, 1); mp.inputs['Rotation'].default_value = (0, 0, turn); mp.inputs['Location'].default_value = (shift, shift * .6, 0); K.new(uv.outputs[0], mp.inputs[0])
+        t = N.new('ShaderNodeTexImage'); t.image = img; t.interpolation = 'Cubic'; K.new(mp.outputs[0], t.inputs[0]); sp = N.new('ShaderNodeSeparateColor'); K.new(t.outputs[0], sp.inputs[0]); return sp.outputs
+    a, b = tex(1.0, 0, 0), tex(.73, 1.1, .37)  # twice, turned and resized: the repeat does not show
+    def noise(k, detail=2.0):
+        n = N.new('ShaderNodeTexNoise'); n.inputs['Scale'].default_value = size * k; n.inputs['Detail'].default_value = detail; K.new(uv.outputs[0], n.inputs['Vector']); return n.outputs[0]
+    patch = step(noise(1.3), .38, .62)
+    end = M('MULTIPLY', M('SUBTRACT', 1.0, neck), 3.0, clamp=True)  # nothing at the join itself
+    on = M('MULTIPLY', M('MULTIPLY', skin, end), M('SUBTRACT', 1.0, eye)); area = _attr(nt, 'rr_pore')
+    pit = M('SUBTRACT', 1.0, M('MINIMUM', a[0], M('ADD', b[0], M('MULTIPLY', patch, .5))))
+    pit = M('MULTIPLY', pit, area)
+    line = M('SUBTRACT', 1.0, M('ADD', M('MULTIPLY', a[1], .6), M('MULTIPLY', b[1], .4)))
+    line = M('MULTIPLY', line, M('ADD', .55, M('MULTIPLY', patch, .45)))
+    uneven = M('MULTIPLY', noise(6.5, 1.0), 1.3)  # soft unevenness of a few millimetres: what still shows at portrait distance
+    h = M('SUBTRACT', M('ADD', uneven, M('MULTIPLY', a[2], .16)), M('ADD', M('MULTIPLY', pit, 1.0), M('MULTIPLY', line, .75)))
+    bp = N.new('ShaderNodeBump'); bp.name = 'RR pores'; bp.inputs['Distance'].default_value = .00016
+    K.new(h, bp.inputs['Height']); K.new(M('MULTIPLY', on, amount), bp.inputs['Strength']); K.new(nm.outputs[0], bp.inputs['Normal']); K.new(bp.outputs[0], bsdf.inputs['Normal'])
+    deep = M('MULTIPLY', M('MULTIPLY', M('ADD', pit, M('MULTIPLY', line, .35)), on), M('MINIMUM', amount, 1.5))
+    # shine: rougher in the pores, uneven in patches, oilier where the pores are
+    ro = bsdf.inputs['Roughness']; src = ro.links[0].from_socket
+    K.new(M('ADD', src, M('SUBTRACT', M('ADD', M('MULTIPLY', deep, .25), M('MULTIPLY', M('MULTIPLY', M('SUBTRACT', patch, .5), on), .07)), M('MULTIPLY', M('MULTIPLY', M('MULTIPLY', area, on), oil), .05))), ro)
+    sp = bsdf.inputs['Specular IOR Level']; was = sp.links[0].from_socket if sp.links else sp.default_value
+    K.new(M('MULTIPLY', was, M('SUBTRACT', 1.0, M('MULTIPLY', deep, .8), clamp=True)), sp)
+    K.new(M('MULTIPLY', M('MULTIPLY', M('MULTIPLY', on, oil), M('ADD', .06, M('MULTIPLY', area, .20))), M('SUBTRACT', 1.0, deep, clamp=True)), bsdf.inputs['Coat Weight'])
+    bsdf.inputs['Coat Roughness'].default_value = .26; bsdf.inputs['Coat IOR'].default_value = 1.45; K.new(bp.outputs[0], bsdf.inputs['Coat Normal'])
+    # colour: blood under the skin is uneven, pores are darker
+    bc = bsdf.inputs['Base Color']; red = M('MULTIPLY', M('SUBTRACT', M('ADD', M('MULTIPLY', noise(2.1, 3.0), .6), M('MULTIPLY', noise(9.0, 2.0), .4)), .5), on); dark = M('SUBTRACT', 1.0, M('MULTIPLY', deep, .13))
+    cc = N.new('ShaderNodeCombineColor')
+    for i, k in enumerate((.10, -.32, -.30)): K.new(M('MULTIPLY', dark, M('ADD', 1.0, M('MULTIPLY', red, k))), cc.inputs[i])
+    K.new(mix(1.0, bc.links[0].from_socket, cc.outputs[0], 'MULTIPLY'), bc)
 
 
 def polish_skin(meshes, rigid=()):
@@ -557,7 +1403,7 @@ def polish_skin(meshes, rigid=()):
             done.add(m)
             skin = mix.inputs['Factor'].links[0].from_socket
             N.new('NodeFrame').name = 'RR polish'  # marker: polish once
-            target = 0.46 if head else 0.09  # normal strength left on skin
+            target = 0.9 if head else 0.3  # normal strength left on skin
             nm = next((n for n in N if n.type == 'NORMAL_MAP'), None)
             msa = next((n for n in N if n.type == 'TEX_IMAGE' and n.image and 'MSA' in n.image.name), None)
             if nm:
@@ -568,10 +1414,28 @@ def polish_skin(meshes, rigid=()):
                         if msa.inputs['Vector'].links: nt.links.new(msa.inputs['Vector'].links[0].from_socket, t.inputs['Vector'])
                         guard = t.outputs['Color']
                     except Exception: traceback.print_exc()
-                nt.links.new(mathn(nt, 'SUBTRACT', 1.0, mathn(nt, 'MULTIPLY', guard, 1.0 - target)), nm.inputs['Strength'])
-            nt.links.new(mathn(nt, 'MULTIPLY', skin, 0.19), bsdf.inputs['Subsurface Weight'])
-            bsdf.inputs['Subsurface Radius'].default_value = (1.0, 0.46, 0.27)
-            bsdf.inputs['Subsurface Scale'].default_value = 0.010
+                keep = mathn(nt, 'SUBTRACT', 1.0, mathn(nt, 'MULTIPLY', guard, 1.0 - target))
+                neck = _attr(nt, 'rr_neck')  # texture bumps fade out toward the neck join
+                nt.links.new(mathn(nt, 'MULTIPLY', keep, mathn(nt, 'SUBTRACT', 1.0, neck)), nm.inputs['Strength'])
+                ro = bsdf.inputs['Roughness']
+                if ro.links:
+                    base_ro = ro.links[0].from_socket; eye = _attr(nt, 'rr_eye')  # skin has a soft sheen, eyes are wet
+                    sk = N.new('ShaderNodeMix'); sk.data_type = 'FLOAT'; nt.links.new(skin, sk.inputs['Factor']); nt.links.new(base_ro, sk.inputs[2])
+                    nt.links.new(mathn(nt, 'SUBTRACT', base_ro, 0.22), sk.inputs[3])
+                    wet = N.new('ShaderNodeMix'); wet.data_type = 'FLOAT'; wet.inputs[3].default_value = 0.06; nt.links.new(eye, wet.inputs['Factor']); nt.links.new(sk.outputs[0], wet.inputs[2])
+                    nt.links.new(wet.outputs[0], ro)
+                    # a big light close by mirrors over the whole iris: at full strength it hid the pupil
+                    nt.links.new(mathn(nt, 'SUBTRACT', 0.45, mathn(nt, 'MULTIPLY', eye, 0.37)), bsdf.inputs['Specular IOR Level'])
+                    try: _skin_layers(ob, m, nt, bsdf, skin, neck, eye, nm)
+                    except Exception: traceback.print_exc()
+                if ro.links:  # and the shine evens out
+                    ev = N.new('ShaderNodeMix'); ev.data_type = 'FLOAT'; ev.inputs[3].default_value = 0.55
+                    src = ro.links[0].from_socket; nt.links.new(neck, ev.inputs['Factor']); nt.links.new(src, ev.inputs[2]); nt.links.new(ev.outputs[0], ro)
+            # Cycles scatters light inside one object only: it stopped dead at the neck join and drew a line, so it fades out there
+            away = mathn(nt, 'SUBTRACT', 1.0, mathn(nt, 'MULTIPLY', _attr(nt, 'rr_neck'), 1.0)); away = mathn(nt, 'MULTIPLY', mathn(nt, 'SUBTRACT', away, 0.2), 2.5); away.node.use_clamp = True  # none in the last centimetre
+            nt.links.new(mathn(nt, 'MULTIPLY', mathn(nt, 'MULTIPLY', skin, 0.6), away), bsdf.inputs['Subsurface Weight'])
+            nt.links.new(mathn(nt, 'MULTIPLY', mathn(nt, 'SUBTRACT', 1.0, _attr(nt, 'rr_neck')), 0.005), bsdf.inputs['Subsurface Scale'])
+            bsdf.inputs['Subsurface Radius'].default_value = (1.0, 0.36, 0.2)
             if not head:  # tracksuit / clothing sheen, off on skin
                 nt.links.new(mathn(nt, 'SUBTRACT', 0.16, mathn(nt, 'MULTIPLY', skin, 0.16)), bsdf.inputs['Sheen Weight'])
                 bsdf.inputs['Sheen Roughness'].default_value = 0.66

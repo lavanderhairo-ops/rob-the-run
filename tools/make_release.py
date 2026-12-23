@@ -5,6 +5,7 @@ Build the app first: dotnet publish app -c Release -o app/bin/publish
 Output: dist/RobTheRun-<version>/ and its .zip
 """
 import importlib.metadata as md
+import re
 import shutil
 import sys
 import zipfile
@@ -15,7 +16,7 @@ REPO = Path(__file__).resolve().parent.parent
 PORTER = REPO / "porter"
 PYTHON = Path(sys.base_prefix)
 OUT = REPO / "dist" / f"RobTheRun-{VERSION}"
-SCRIPTS = ["desktop_backend.py", "dump.py", "charbuild.py", "anim.py", "equipment_fit.py", "map_tool.py",
+SCRIPTS = ["desktop_backend.py", "dump.py", "charbuild.py", "anim.py", "equipment_fit.py", "map_tool.py", "sky_tool.py",
            "paths.py", "layouts.json", "setup_data.py", "parts_scan.py", "build_wearable_icons.py", "build_clip_icons.py"]
 APP = ["Rob The Run.exe", "Rob The Run.dll", "Rob The Run.deps.json", "Rob The Run.runtimeconfig.json"]
 # UnityPy and what it needs to read meshes and textures. fmod (audio) is left out: its licence forbids
@@ -23,7 +24,7 @@ APP = ["Rob The Run.exe", "Rob The Run.dll", "Rob The Run.deps.json", "Rob The R
 PACKAGES = ["UnityPy", "TypeTreeGeneratorAPI", "numpy", "Pillow", "tpk-ar", "typing-extensions", "attrs", "fsspec", "astc-encoder-py",
             "archspec", "etcpak", "texture2ddecoder", "brotli", "lz4"]
 PY_SKIP = {"Lib/site-packages", "Scripts", "include", "libs", "tcl", "Lib/tkinter", "Lib/idlelib", "Lib/test",
-           "Lib/turtledemo", "Doc", "Tools"}
+           "Lib/turtledemo", "Doc", "Tools", "share"}
 # Anything that came out of the game must never ship.
 FORBIDDEN = (".bundle", "index.json", "parts.json", "clips.json", "cabmap.json", "wearable-icons.zip", "clip-icons.zip", "held-icons.zip", ".rrp", ".npz")
 
@@ -89,6 +90,10 @@ def main():
     shutil.copy2(REPO / "tools" / "README.txt", OUT / "README.txt")
     (OUT / "THIRD-PARTY-NOTICES.txt").write_text(notices(), encoding="utf-8")
     copy_python(OUT / "python")
+    used = {m for p in (OUT / "porter").glob("*.py") for m in re.findall(r"^\s*(?:import|from) (\w+)", p.read_text(encoding="utf-8"), re.M)}
+    missing = [m for m in sorted(used) if (PORTER / f"{m}.py").exists() and f"{m}.py" not in SCRIPTS]
+    if missing:
+        raise SystemExit(f"Scripts the app needs are not in SCRIPTS: {missing}")
     bad = [p for p in OUT.rglob("*") if p.is_file() and p.name.endswith(FORBIDDEN) and "site-packages" not in p.parts]
     if bad:
         raise SystemExit(f"Game-derived files found in the release: {bad[:5]}")

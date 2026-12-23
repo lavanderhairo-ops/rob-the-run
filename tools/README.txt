@@ -44,6 +44,17 @@ Maps              Pick a map, drag a box over the part you want, and send it.
 3D view: drag to orbit, right-drag to pan, scroll to zoom, F to frame.
 
 
+POSING IN BLENDER
+-----------------
+Characters come in with a posing rig and a tablet beside them that shows their face.
+1. Select the character, press N, open the "Rob Run" tab and click Start posing.
+2. Drag the hands, feet, body and head controls. Drag the dots on the tablet to change the face.
+   Mirror left and right makes both sides of the face move together. The tablet never shows in renders.
+3. The panel also has ready-made faces and hand poses, and sliders for the eyes and skin.
+Characters from an older add-on: select one and click Add posing rig.
+Only want the plain game bones? Untick "Posing rig on new characters".
+
+
 WHERE THINGS GO
 ---------------
 data\    catalogs and pictures made from your game files on first start
