@@ -13,6 +13,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import look_tool
 import paths
 
 
@@ -169,10 +170,20 @@ def make_preview(directory, target, daylight_skin=False, frame=0):
                     groups.extend(paint_zones(scene["mats"].get(name, {}), mesh, faces, name))
             if not groups:
                 continue
+            layers = []
+            for name, faces, *flat in groups if scene.get("tattoo") and "uv2" in mesh else ():
+                mat = scene["mats"].get(name, {})
+                sheet = scene["tattoo"].get("head" if "head" in name.lower() else "body")
+                if sheet and look_tool.is_skin(name, mat):
+                    layer = look_tool.ink_layer(directory, f"{node['mesh']}_{len(layers)}", mesh, faces, name, mat, sheet)
+                    if layer:
+                        layers.append(layer)
             stream.write(struct.pack("<II", len(vertices), len(groups)))
             stream.write(packed.tobytes())
             for name, faces, *flat in groups:
                 texture, tint = surface(directory, scene["mats"].get(name, {}))
+                if scene.get("skin") and look_tool.is_skin(name, scene["mats"].get(name, {})):
+                    texture = look_tool.tinted(directory, name, scene["mats"][name], scene["skin"]).encode("utf-8")
                 if flat:  # a car paint zone: one flat colour
                     texture, tint = b"", np.clip(flat[0][:3], 0, 1)
                 stream.write(struct.pack("<II3f", faces.size, len(texture), *tint))
@@ -181,6 +192,17 @@ def make_preview(directory, target, daylight_skin=False, frame=0):
                 stream.write(texture)
                 stream.write(faces.astype("<i4").tobytes())
             count += 1
+            for texture, faces in layers:  # the ink lies half a millimetre above the skin
+                place = mesh["uv2"] * [1, -1] + [0, 1]
+                stream.write(struct.pack("<II", len(vertices), 1))
+                stream.write(np.c_[(vertices + normals * .0005) * [-1, 1, 1], normals * [-1, 1, 1], place].astype("<f4").tobytes())
+                texture = texture.encode("utf-8")
+                stream.write(struct.pack("<II3f", faces.size, len(texture), 1, 1, 1))
+                if daylight_skin:
+                    stream.write(struct.pack("<f", .999))  # below 1: drawn after the solid surfaces
+                stream.write(texture)
+                stream.write(faces.astype("<i4").tobytes())
+                count += 1
         stream.seek(4)
         stream.write(struct.pack("<I", count))
     tmp.replace(target)
@@ -244,6 +266,8 @@ def prepare(source, cache, action, payload, build_preview=None):
             return map_tool.overview(source, cache, payload["overview"])
         if payload.get("list"):
             return map_tool.map_list(source, cache)
+        if payload.get("looks"):
+            return look_tool.options(cache)
         if payload.get("skies"):
             import sky_tool
             return sky_tool.sky_list()

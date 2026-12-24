@@ -257,6 +257,44 @@
          <ComboBox x:Name="Rig" SelectionChanged="RigChanged"/>
          <Label Style="{StaticResource Field}" Target="{Binding ElementName=Body}" Content="Outfit" Margin="0,8,0,0"/>
          <ComboBox x:Name="Body" Style="{StaticResource WearablePicker}" SelectionChanged="PartChanged"/>
+         <Label Style="{StaticResource Field}" Target="{Binding ElementName=Skin}" Content="Skin color" Margin="0,8,0,0"/>
+         <ListBox x:Name="Skin" SelectionChanged="LookChanged" BorderThickness="0" Background="Transparent" Padding="0"
+          ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.VerticalScrollBarVisibility="Disabled" AutomationProperties.Name="Skin color">
+          <ListBox.ItemsPanel><ItemsPanelTemplate><UniformGrid Columns="7"/></ItemsPanelTemplate></ListBox.ItemsPanel>
+          <ListBox.ItemContainerStyle>
+           <Style TargetType="ListBoxItem">
+            <Setter Property="ToolTip" Value="{Binding Label}"/>
+            <Setter Property="AutomationProperties.Name" Value="{Binding Label}"/>
+            <Setter Property="Template">
+             <Setter.Value>
+              <ControlTemplate TargetType="ListBoxItem">
+               <Border x:Name="Ring" Margin="1" Padding="2" CornerRadius="6" BorderThickness="2" BorderBrush="Transparent" Background="Transparent">
+                <Border Height="26" CornerRadius="4" Background="{Binding Color}">
+                 <TextBlock x:Name="Auto" Text="Auto" FontSize="11" Foreground="#22252A" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed"/>
+                </Border>
+               </Border>
+               <ControlTemplate.Triggers>
+                <DataTrigger Binding="{Binding Key}" Value="{x:Null}"><Setter TargetName="Auto" Property="Visibility" Value="Visible"/></DataTrigger>
+                <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Ring" Property="BorderBrush" Value="#6B7178"/></Trigger>
+                <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Ring" Property="BorderBrush" Value="#197FC6"/></Trigger>
+                <Trigger Property="IsSelected" Value="True"><Setter TargetName="Ring" Property="BorderBrush" Value="{StaticResource Accent}"/></Trigger>
+               </ControlTemplate.Triggers>
+              </ControlTemplate>
+             </Setter.Value>
+            </Setter>
+           </Style>
+          </ListBox.ItemContainerStyle>
+         </ListBox>
+        </StackPanel>
+       </Expander>
+       <Expander x:Name="TattooSection" Style="{StaticResource BuilderExpander}" Header="Tattoos">
+        <StackPanel Margin="10,9,10,9">
+         <DockPanel Margin="0,0,0,6">
+          <Button x:Name="TattooAll" DockPanel.Dock="Right" Content="All" Click="AllTattoos" Padding="8,3" Margin="5,0,0,0"/>
+          <Button x:Name="TattooClear" DockPanel.Dock="Right" Content="Clear" Click="ClearTattoos" Padding="8,3" IsEnabled="False"/>
+          <TextBlock x:Name="TattooHint" Style="{StaticResource Caption}" Text="Click to add or remove. Clothes and hair cover them." TextWrapping="Wrap" VerticalAlignment="Center"/>
+         </DockPanel>
+         <ListBox x:Name="Tattoos" Style="{StaticResource IconGrid}" SelectionMode="Multiple" SelectionChanged="LookChanged" Height="300" AutomationProperties.Name="Tattoos"/>
         </StackPanel>
        </Expander>
        <Expander x:Name="HeadSection" Style="{StaticResource BuilderExpander}" Header="Head, hair and face">

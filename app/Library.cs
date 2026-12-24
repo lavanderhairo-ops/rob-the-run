@@ -33,7 +33,9 @@ internal sealed record Choice(string? Value, string Label, BitmapSource? Icon = 
 {
     public override string ToString() => Label;
 }
-internal sealed record CharacterJob(string Gender, string[] Parts, string? Gun, string? Anim, bool Whole, int? Frame = null, int? Strip = null);
+internal sealed record CharacterJob(string Gender, string[] Parts, string? Gun, string? Anim, bool Whole, int? Frame = null, int? Strip = null,
+    string? Skin = null, int[]? Tattoos = null);
+internal sealed record SkinChoice(string? Key, string Label, System.Windows.Media.Brush Color);
 internal sealed record Prepared(string? Folder, string? Preview, int Meshes, string? Error, int Frames = 0, string[]? Strip = null, int[]? Indices = null);
 
 internal sealed partial class Library
@@ -236,6 +238,38 @@ internal sealed partial class Library
             catch (OperationCanceledException) { return; }
             catch (Exception error) when (error is IOException or InvalidOperationException or TimeoutException) { }
         }
+    }
+
+    /// <summary>Skin colours and tattoos to pick from; the tattoo pictures come from the user's own game files.</summary>
+    public async Task<(SkinChoice[] Skins, Choice[] Tattoos)> LooksAsync()
+    {
+        var reply = await MapInfoAsync(new { looks = true }, CancellationToken.None);
+        var skins = reply.GetProperty("skins").EnumerateArray().Select(s =>
+        {
+            var brush = new System.Windows.Media.SolidColorBrush(
+                (System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString(s.GetProperty("color").GetString()!));
+            brush.Freeze();
+            return new SkinChoice(s.GetProperty("key").GetString(), s.GetProperty("label").GetString()!, brush);
+        }).ToArray();
+        var tattoos = reply.GetProperty("tattoos").EnumerateArray().Select(t =>
+        {
+            BitmapImage? icon = null;
+            if (t.GetProperty("icon").GetString() is string file && File.Exists(file))
+            {
+                try
+                {
+                    icon = new BitmapImage();
+                    icon.BeginInit();
+                    icon.CacheOption = BitmapCacheOption.OnLoad;
+                    icon.UriSource = new Uri(file);
+                    icon.EndInit();
+                    icon.Freeze();
+                }
+                catch (Exception problem) when (problem is IOException or NotSupportedException) { icon = null; }
+            }
+            return new Choice(t.GetProperty("key").GetString(), t.GetProperty("label").GetString()!, icon);
+        }).ToArray();
+        return (skins, tattoos);
     }
 
     /// <summary>Map list and overview requests: answered by the same warm asset worker.</summary>

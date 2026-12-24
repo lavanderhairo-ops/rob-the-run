@@ -35,7 +35,7 @@ Blender add-on (needed for "Send to Blender"):
 USING IT
 --------
 Browse models     Search or pick a category, click a model to see it in 3D, then Send to Blender.
-Character builder Pick outfit, head, hair, headgear, backpack, keychain, held item and a pose or animation.
+Character builder Pick outfit, skin color, tattoos, head, hair, headgear, backpack, keychain, held item and a pose or animation.
 Maps              Pick a map, drag a box over the part you want, and send it.
                   Scroll to zoom the map, right-drag to move it, double-click to fit.
                   Tick or untick Ground, Buildings and props, and Small clutter.
@@ -51,6 +51,7 @@ Characters come in with a posing rig and a tablet beside them that shows their f
 2. Drag the hands, feet, body and head controls. Drag the dots on the tablet to change the face.
    Mirror left and right makes both sides of the face move together. The tablet never shows in renders.
 3. The panel also has ready-made faces and hand poses, and sliders for the eyes and skin.
+   Skin color and tattoo strength are under Skin. Pick the tattoos themselves in the app.
 Characters from an older add-on: select one and click Add posing rig.
 Only want the plain game bones? Untick "Posing rig on new characters".
 

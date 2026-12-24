@@ -32,7 +32,7 @@ public partial class MainWindow : Window
         this.library = library;
         InitializeComponent();
         DarkTitleBar.Apply(this);
-        Loaded += (_, _) => _ = library.WarmUpAsync();
+        Loaded += (_, _) => { _ = library.WarmUpAsync(); _ = LoadLooksAsync(); };
         slots = new()
         {
             ["body"] = Body, ["head"] = Head, ["hair"] = Hair, ["beard"] = Beard,
@@ -86,6 +86,7 @@ public partial class MainWindow : Window
         Pick(slot => slot is "head" or "bag");  // these decide which beards and keychains are listed
         FillParts(true);
         Pick(slot => slot is not ("head" or "bag"));
+        SetLook(job.Skin, job.Tattoos);
         HeldSearch.Clear();
         ClipSearch.Clear();
         FillHeld(false);
@@ -440,6 +441,7 @@ public partial class MainWindow : Window
         HeldSearch.Clear();
         ClipSearch.Clear();
         FullClip.IsChecked = false;
+        SetLook(null, null);
         FillParts(false);
         FillHeld(false);
         FillClips(keep: false);
@@ -463,7 +465,80 @@ public partial class MainWindow : Window
 
     CharacterJob Job(bool whole) => new(gender, slots.Values.Select(Value).OfType<string>().ToArray(),
         Value(Held), Value(AnimationChoice), whole && Value(AnimationChoice) != null,
-        Value(AnimationChoice) != null && !(whole && Value(AnimationChoice) != null) ? (int)FrameSlider.Value : null);
+        Value(AnimationChoice) != null && !(whole && Value(AnimationChoice) != null) ? (int)FrameSlider.Value : null,
+        Skin: skin, Tattoos: tattoos.Count > 0 ? tattoos.ToArray() : null);
+
+    // ---- skin color and tattoos. Kept apart from the lists, which arrive a moment after the window opens.
+    string? skin;
+    readonly SortedSet<int> tattoos = new();
+
+    async Task LoadLooksAsync()
+    {
+        try
+        {
+            var (skins, inks) = await library.LooksAsync();
+            if (closed)
+                return;
+            bool was = binding;
+            binding = true;
+            var plain = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0xC9, 0xCD, 0xD2));
+            Skin.ItemsSource = skins.Prepend(new SkinChoice(null, "As painted in the game files", plain)).ToArray();
+            Tattoos.ItemsSource = inks;
+            binding = was;
+            SetLook(skin, tattoos.ToArray());
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception problem)
+        {
+            if (!closed)
+                TattooHint.Text = $"Couldn’t read the tattoos. {ErrorMessage(problem)}";
+        }
+    }
+
+    void SetLook(string? color, int[]? chosen)
+    {
+        bool was = binding;
+        binding = true;
+        skin = color;
+        var numbers = (chosen ?? []).ToArray();
+        tattoos.Clear();
+        tattoos.UnionWith(numbers);
+        Skin.SelectedItem = Skin.Items.OfType<SkinChoice>().FirstOrDefault(s => s.Key == color);
+        Tattoos.SelectedItems.Clear();
+        foreach (var item in Tattoos.Items.OfType<Choice>().Where(t => tattoos.Contains(int.Parse(t.Value!))))
+            Tattoos.SelectedItems.Add(item);
+        ShowTattooCount();
+        binding = was;
+    }
+
+    void ShowTattooCount()
+    {
+        TattooClear.IsEnabled = tattoos.Count > 0;
+        TattooSection.Header = tattoos.Count > 0 ? $"Tattoos ({tattoos.Count})" : "Tattoos";
+    }
+
+    void LookChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (binding)
+            return;
+        skin = (Skin.SelectedItem as SkinChoice)?.Key;
+        tattoos.Clear();
+        tattoos.UnionWith(Tattoos.SelectedItems.OfType<Choice>().Select(t => int.Parse(t.Value!)));
+        ShowTattooCount();
+        _ = UpdateCharacterAsync();
+    }
+
+    void ClearTattoos(object sender, RoutedEventArgs e)
+    {
+        SetLook(skin, null);
+        _ = UpdateCharacterAsync();
+    }
+
+    void AllTattoos(object sender, RoutedEventArgs e)
+    {
+        SetLook(skin, Tattoos.Items.OfType<Choice>().Select(t => int.Parse(t.Value!)).ToArray());
+        _ = UpdateCharacterAsync();
+    }
 
     // ---- animation groups + timeline ----
     const string AllAnimations = "All animations";

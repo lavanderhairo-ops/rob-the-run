@@ -462,6 +462,39 @@ def set_skin(ao, detail=None, shine=None):
             if v is not None: m.node_tree.nodes[n].outputs[0].default_value = v
 
 
+def dye_materials(ao):
+    return [m for m in dict.fromkeys(m for o in ao.children if o.type == 'MESH' for m in o.data.materials) if m and m.use_nodes and 'RR skin colour' in m.node_tree.nodes]
+
+
+def skin_colour(ao):
+    """(skin colour, strength of the tattoos or None when it has none). None: imported with an older add-on."""
+    N = [m.node_tree.nodes for m in dye_materials(ao)]
+    if N: return tuple(N[0]['RR skin colour'].outputs[0].default_value[:3]), next((n['RR tattoo strength'].outputs[0].default_value for n in N if 'RR tattoo strength' in n), None)
+
+
+_REPAINT = set()
+
+
+def _repaint():
+    for name in list(_REPAINT):
+        _REPAINT.discard(name); m = bpy.data.materials.get(name)
+        if m:
+            try: _paint_solid(m)
+            except Exception: traceback.print_exc()
+
+
+def set_skin_colour(ao, colour=None, tattoo=None, now=False):
+    """Head and body together. The picture for solid view follows a moment later, so dragging a colour stays smooth."""
+    for m in dye_materials(ao):
+        N = m.node_tree.nodes
+        if colour is not None: N['RR skin colour'].outputs[0].default_value = (*colour[:3], 1)
+        if tattoo is not None and 'RR tattoo strength' in N: N['RR tattoo strength'].outputs[0].default_value = tattoo
+        _REPAINT.add(m.name)
+    if now: _repaint(); return
+    if bpy.app.timers.is_registered(_repaint): bpy.app.timers.unregister(_repaint)
+    bpy.app.timers.register(_repaint, first_interval=0.4)
+
+
 def _lashes(meshes):
     """Eyelashes share the brow material but come without a texture layout, and their vertex colour is black."""
     for ob in meshes:
@@ -675,7 +708,7 @@ def build(d, tag):
         m = trs(n); W.append(m if n['parent'] < 0 else W[n['parent']] @ m)
     col = bpy.data.collections.new(tag); bpy.context.scene.collection.children.link(col)
     root = None  # no wrapper empty (Ilm's rule): objects sit loose in their collection
-    out = {'col': col, 'W': W, 'nodes': nodes}
+    out = {'col': col, 'W': W, 'nodes': nodes, 'skin': J.get('skin'), 'tattoo': {k: os.path.join(d, f) for k, f in (J.get('tattoo') or {}).items()}}
     import re
     dropped = {'lower LOD name': 0, 'first-person / stencil copy': 0, 'mirrored reflection copy': 0}
     for i, n in enumerate(nodes):
@@ -704,6 +737,10 @@ def build(d, tag):
             li = np.zeros(len(me.loops), int); me.loops.foreach_get('vertex_index', li)
             u = uv[li].copy(); u[:, 1] = u[:, 1]  # unity uv origin bottom-left like blender
             lay.data.foreach_set('uv', u.ravel())
+        if 'uv2' in A.files:  # layout of the tattoo sheet
+            lay2 = me.uv_layers.new(name='UV2')
+            li2 = np.zeros(len(me.loops), int); me.loops.foreach_get('vertex_index', li2)
+            lay2.data.foreach_set('uv', A['uv2'][li2].ravel())
         if 'uv3' in A.files:  # car print (livery) UVs: Kefir_Vehicle_Paint reads the print on UV3
             lay3 = me.uv_layers.new(name='UV3')
             li3 = np.zeros(len(me.loops), int); me.loops.foreach_get('vertex_index', li3)
@@ -847,7 +884,7 @@ def rig(info, tag):
         ob.matrix_world = mw
     try: join_neck([ob for ob, *_ in sk])
     except Exception: traceback.print_exc()
-    unify_skin([ob for ob, *_ in sk])
+    unify_skin([ob for ob, *_ in sk], info.get('skin'), info.get('tattoo'))
     polish_skin([ob for ob, *_ in sk], [ob for ob, _ in info.get('attach', [])])
     parts = [ob for ob, *_ in sk] + [ob for ob, _ in info.get('attach', [])]
     for ob in parts: ob['rr part'] = 1  # an outfit swap replaces these and leaves the user's own objects alone
@@ -862,13 +899,16 @@ def rig(info, tag):
     for m in {m for ob in parts if ob.type == 'MESH' for m in ob.data.materials if m and m.use_nodes}:  # the picture solid view shows
         N = m.node_tree.nodes; n = N.get('RR solid')
         t = next((x for x in N if x.type == 'TEX_IMAGE' and x.image and 'BaseMap' in x.image.name), None)
-        if n: N.active = n
+        if n: N.active = n; _paint_solid(m)
         elif t and 'rr_hair' in m:
             try:
                 h = list(m['rr_hair']); px = _pixels(t.image).copy()
                 px[..., :3] = _srgb(np.clip(_hair_px(px, (h[:3], h[3:6], h[6] > 0.5)), 0, 1)); _solid_node(m, m.name + ' solid', px, *t.image.size)
             except Exception: traceback.print_exc()
         elif t: N.active = t
+    for ob in parts:  # solid view reads the active layout, materials the render one
+        lay = ob.type == 'MESH' and ob.data.uv_layers.get('RR solid')
+        if lay: ob.data.uv_layers.active = lay; ob.data.uv_layers['UV0'].active_render = True
     tidy_bones(ao)
     # the game turns the forearm twist bones with the hand; do the same here
     for side in 'RL':
@@ -1164,7 +1204,7 @@ def _join_tone(m, meshes, lin, gate):
     return np.median(got, axis=0) if len(got) > 5 else None
 
 
-def unify_skin(meshes):
+def unify_skin(meshes, colour=None, tattoo=None):
     """Bring the body's skin to the tone of the head and keep what is painted in the texture (lips, blush, shading)."""
     mats = {m for ob in meshes for m in ob.data.materials
             if m and m.use_nodes and any(k in m.name.lower() for k in ('body', 'head', 'naked'))}
@@ -1214,11 +1254,24 @@ def unify_skin(meshes):
                 else: sock.default_value = v
             return n.outputs[0]
         q = math('DIVIDE', sep.outputs[1], sep.outputs[0]); w = math('DIVIDE', sep.outputs[2], sep.outputs[1])
-        fac = ramp(msa.outputs['Alpha'], 0.3, 0.6)
-        for x in (ramp(q, 0.2, 0.32), ramp(q, 0.92, 0.98, True), ramp(w, 0.35, 0.5), math('SUBTRACT', 1.0, _attr(nt, 'rr_eye'))): fac = math('MULTIPLY', fac, x)
+        fac = ramp(msa.outputs['Alpha'], 0.3, 0.6); no_eye = math('SUBTRACT', 1.0, _attr(nt, 'rr_eye')); bare = math('MULTIPLY', fac, no_eye)
+        face = math('MULTIPLY', bare, ramp(q, 0.92, 0.98, True))  # with the lips, which RR skin leaves out; without teeth
+        for x in (ramp(q, 0.2, 0.32), ramp(q, 0.92, 0.98, True), ramp(w, 0.35, 0.5), no_eye): fac = math('MULTIPLY', fac, x)
         out = mix('MIX', fac, src, even.outputs[2]); out.name = 'RR skin'
+        # FACT: the game multiplies the skin with the skin colour, then with the ink of the tattoos
+        dye = N.new('ShaderNodeRGB'); dye.name = 'RR skin colour'; dye.label = 'Skin colour'; dye.outputs[0].default_value = srgb_lin(colour) if colour else (1, 1, 1, 1)
+        out = mix('MULTIPLY', face if head else fac, out.outputs[2], dye.outputs[0])
+        sheet = (tattoo or {}).get('head' if head else 'body')
+        sheet = sheet if sheet and any(m in list(o.data.materials) and 'UV2' in o.data.uv_layers for o in meshes) else None
+        if sheet and os.path.exists(sheet):
+            uv = N.new('ShaderNodeUVMap'); uv.uv_map = 'UV2'
+            t = N.new('ShaderNodeTexImage'); t.name = 'RR tattoo'; t.label = 'Tattoos'; t.image = bpy.data.images.load(sheet, check_existing=True); K.new(uv.outputs[0], t.inputs[0])
+            ink = N.new('ShaderNodeValue'); ink.name = 'RR tattoo strength'; ink.label = 'Tattoo strength'; ink.outputs[0].default_value = 1.0
+            out = mix('MULTIPLY', math('MULTIPLY', bare if head else fac, ink.outputs[0]), out.outputs[2], t.outputs[0])
         K.new(out.outputs[2], bsdf.inputs['Base Color'])
-        try: _solid_skin(m, raw.node.image if raw.node.type == 'TEX_IMAGE' else None, msa.image, tone, fit, keep, meshes)
+        try:
+            _solid_skin(m, raw.node.image if raw.node.type == 'TEX_IMAGE' else None, msa.image, tone, fit, keep, meshes)
+            if N.get('RR tattoo') and N.get('RR solid'): _solid_ink(m, meshes, N['RR tattoo'].image, msa.image, raw.node.image, head)
         except Exception: traceback.print_exc()
 
 
@@ -1269,6 +1322,98 @@ def _solid_skin(m, base, msa, tone, fit, keep, meshes):
     own = (tone + (raw * np.array(fit, np.float32) - tone) * keep) * ao; own = own + (tone - own) * neck[..., None]
     px[..., :3] = _srgb(np.clip(lin + (own - lin) * skin, 0, 1)); px[..., 3] = 1.0
     _solid_node(m, m.name + ' solid', px, w, h)
+
+
+def _picture_node(m, role, px):
+    """A picture kept with the material for repainting solid view; the shader does not use it."""
+    h, w = px.shape[:2]; img = bpy.data.images.new(f'{m.name} {role}', w, h, alpha=True); img.alpha_mode = 'CHANNEL_PACKED'; img.pixels.foreach_set(px.astype(np.float32).ravel()); img.update(); img.pack()
+    n = m.node_tree.nodes.new('ShaderNodeTexImage'); n.image = img; n.name = 'RR ' + role; n.label = 'Solid view only'; n.location = (-1300, 1000); return n
+
+
+def _dye_mask(m, w, h):
+    """Where the skin colour goes, per pixel: the same rule as the material."""
+    base, msa = (next(n.image for n in m.node_tree.nodes if n.type == 'TEX_IMAGE' and n.image and k in n.image.name) for k in ('BaseMap', 'MSA'))
+    fit = lambda a: a[np.arange(h) * a.shape[0] // h][:, np.arange(w) * a.shape[1] // w]
+    lin = _lin_a(fit(_pixels(base))[..., :3]); al = fit(_pixels(msa))[..., 3]
+    if 'head' not in m.name.lower(): return _skin_gate(lin, al)
+    return _ramp(al, 0.3, 0.6) * (1 - _ramp(lin[..., 1] / np.maximum(lin[..., 0], 1e-5), 0.92, 0.98))
+
+
+def _solid_ink(m, meshes, sheet, msa, base, head):
+    """Solid view can only show one picture in one layout: work the tattoos into it. On bodies both arms or legs often share one
+    place in the texture, so the picture is laid down twice side by side and a face with ink gets a place of its own."""
+    solid = m.node_tree.nodes['RR solid']; w, h = solid.image.size; px = _pixels(solid.image)
+    S = _pixels(sheet)[::2, ::2, :3].copy(); sh, sw = S.shape[:2]
+    fit = lambda a: a[np.arange(h) * a.shape[0] // h][:, np.arange(w) * a.shape[1] // w]
+    al = fit(_pixels(msa))[..., 3]; skin = _ramp(al, 0.3, 0.6) if head else _skin_gate(_lin_a(fit(_pixels(base))[..., :3]), al)
+    wide = 1 if head else 2; ink = np.ones((h, w * wide, 3), np.float32); taken = np.zeros((h, w * wide), bool)
+    for ob in meshes:
+        me = ob.data; slots = {i for i, x in enumerate(me.materials) if x == m}
+        if not slots or 'UV0' not in me.uv_layers: continue
+        n = len(me.loops); u0 = np.empty(n * 2, np.float32); me.uv_layers['UV0'].data.foreach_get('uv', u0); u0 = u0.reshape(-1, 2).copy(); u2 = None
+        if 'UV2' in me.uv_layers: u2 = np.empty(n * 2, np.float32); me.uv_layers['UV2'].data.foreach_get('uv', u2); u2 = u2.reshape(-1, 2)
+        ghost = me.attributes.get('rr_ghost'); new = u0.copy(); faces = {}; me.calc_loop_triangles()
+        for t in me.loop_triangles:
+            if t.material_index in slots and not (ghost and ghost.data[t.polygon_index].value): faces.setdefault(t.polygon_index, []).append(tuple(t.loops))
+        def cover(tris, second):  # the pixels of a face, with the ink on them
+            for L in tris:
+                L = list(L); q = u0[L] - shift; P = q * (w, h) - .5
+                x0, y0 = np.maximum(np.floor(P.min(0)).astype(int) - 1, 0); x1, y1 = np.minimum(np.ceil(P.max(0)).astype(int) + 2, (w, h))
+                (ax, ay), (bx, by), (cx, cy) = P; d = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
+                if x1 <= x0 or y1 <= y0 or abs(d) < 1e-6: continue
+                X, Y = np.meshgrid(np.arange(x0, x1), np.arange(y0, y1)); a = ((by - cy) * (X - cx) + (cx - bx) * (Y - cy)) / d; b = ((cy - ay) * (X - cx) + (ax - cx) * (Y - cy)) / d; c = 1 - a - b
+                edge = 1.5 * max(np.hypot(*(P[0] - P[1])), np.hypot(*(P[1] - P[2])), np.hypot(*(P[2] - P[0]))) / abs(d); low = np.minimum(np.minimum(a, b), c)
+                col = None
+                if second is not None:
+                    at = a[..., None] * second[L[0]] + b[..., None] * second[L[1]] + c[..., None] * second[L[2]]
+                    col = S[(at[..., 1] * sh).astype(int).clip(0, sh - 1), (at[..., 0] * sw).astype(int).clip(0, sw - 1)]
+                yield (slice(y0, y1), x0, x1), low >= -edge, low > 0, col
+        inked = set()
+        if u2 is not None:
+            for p, tris in faces.items():
+                q = u2[[i for L in tris for i in L]]
+                if (np.abs(q).sum(1) < 1e-4).any(): continue
+                x0, y0 = (q.min(0) * (sw, sh)).astype(int).clip(0); x1, y1 = (q.max(0) * (sw, sh)).astype(int) + 1
+                if max(x1 - x0, y1 - y0) < sw / 4 and S[y0:y1 + 1, x0:x1 + 1].min(initial=1) < .96: inked.add(p)
+        for p in sorted(faces, key=lambda p: p not in inked):
+            tris = faces[p]; ids = sorted({i for L in tris for i in L}); shift = np.floor(u0[ids].mean(0)); half = 0
+            if wide == 2:  # the half where it is in nobody's way
+                a = u0[ids] - shift; x0, y0 = (a.min(0) * (w, h)).astype(int).clip(0); x1, y1 = (a.max(0) * (w, h)).astype(int) + 2
+                if taken[y0:y1, x0:min(x1, w)].any():
+                    hit = [sum(int((taken[s, x0 + k * w:x1 + k * w] & inside).sum()) for (s, x0, x1), _, inside, _ in cover(tris, None)) for k in (0, 1)]; half = int(hit[1] < hit[0])
+                new[ids] = (a + (half, 0)) * (.5, 1)
+            if p in inked:
+                for (s, x0, x1), grown, inside, col in cover(tris, u2):
+                    at = (s, slice(x0 + half * w, x1 + half * w)); k = (skin[s, x0:x1] * grown)[..., None]
+                    ink[at] = np.where(taken[at][..., None] & ~inside[..., None], ink[at], np.where(grown[..., None], 1 - k + k * _lin_a(col), ink[at])); taken[at] |= inside
+        if wide == 2:
+            if 'RR solid' not in me.uv_layers: me.uv_layers.new(name='RR solid').data.foreach_set('uv', u0.ravel())
+            lay = me.uv_layers['RR solid'].data; now = np.empty(n * 2, np.float32); lay.foreach_get('uv', now); now = now.reshape(-1, 2); mine = np.zeros(n, bool); mi = [q.loop_indices for q in me.polygons if q.material_index in slots]
+            mine[[i for q in mi for i in q]] = True; seen = np.zeros(n, bool); seen[[i for f in faces.values() for L in f for i in L]] = True
+            now[mine & seen] = new[mine & seen]; now[mine & ~seen] = u0[mine & ~seen] * (.5, 1); lay.foreach_set('uv', now.ravel())
+    src = px.copy(); src[..., 3] = _dye_mask(m, w, h); src = np.concatenate([src] * wide, 1) if wide == 2 else src
+    _picture_node(m, 'solid source', src); _picture_node(m, 'solid ink', np.dstack([_srgb(np.clip(ink, 0, 1)), np.ones(ink.shape[:2], np.float32)]))
+
+
+def _paint_solid(m):
+    """Bring the solid view picture in line with the skin colour and the tattoos set on the material."""
+    N = m.node_tree.nodes; n, dye = N.get('RR solid'), N.get('RR skin colour')
+    if not n or not n.image or not dye: return
+    c = np.array(dye.outputs[0].default_value[:3], np.float32); s = N.get('RR solid source'); ink = N.get('RR solid ink')
+    if not s:
+        if c.min() > .999: return
+        px = _pixels(n.image); px[..., 3] = _dye_mask(m, *n.image.size); s = _picture_node(m, 'solid source', px)
+    # the pictures have 256 steps: tables are ten times faster than the formulas
+    to_lin = _lin_a(np.arange(256, dtype=np.float32) / 255).astype(np.float32); to_srgb = _srgb(np.arange(65536, dtype=np.float32) / 65535).astype(np.float32)
+    lin = lambda a: to_lin[(a * 255 + .5).astype(np.uint8)]
+    px = _pixels(s.image); h, w = px.shape[:2]; out = np.ones_like(px); k = px[..., 3]
+    power = N['RR tattoo strength'].outputs[0].default_value if ink else 0; inks = _pixels(ink.image) if power else None
+    for i in range(3):
+        v = lin(px[..., i]) * (1 + k * (c[i] - 1))
+        if power: v *= 1 + (lin(inks[..., i]) - 1) * power
+        out[..., i] = to_srgb[(np.clip(v, 0, 1) * 65535 + .5).astype(np.uint16)]
+    if tuple(n.image.size) != (w, h): n.image.scale(w, h)
+    n.image.pixels.foreach_set(out.ravel()); n.image.update(); n.image.pack(); N.active = n
 
 
 def _skin_guard(img, grow=4):

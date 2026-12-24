@@ -10,6 +10,7 @@ import numpy as np
 from UnityPy.helpers.MeshHelper import MeshHandler
 from desktop_backend import trs
 from equipment_fit import fit_facewear, nearest_surface
+import look_tool
 import paths
 
 HERE = Path(__file__).resolve().parent
@@ -176,6 +177,8 @@ def build_character(JOB, assets):
     if preview_textures:
         preview_textures.mkdir(parents=True, exist_ok=True)
     preview_maps = ('_BaseMap', '_MainTex', '_BaseColorMap')
+    skin_color, tattoos = look_tool.chosen(JOB)
+    if skin_color or tattoos: preview_maps += ('_MaskMap',)  # its alpha says where the skin is
     t0 = time.time()
 
     BASE = {'m': ('Assets/Content/Character/Man/Player_Man.prefab', PLAYER_BUNDLE),
@@ -269,6 +272,7 @@ def build_character(JOB, assets):
         arr = {'v': np.array(h.m_Vertices, np.float32).reshape(nv, -1)[:, :3]}
         if h.m_Normals is not None and len(h.m_Normals): arr['n'] = np.array(h.m_Normals, np.float32).reshape(nv, -1)[:, :3]
         if h.m_UV0 is not None and len(h.m_UV0): arr['uv'] = np.array(h.m_UV0, np.float32).reshape(nv, -1)[:, :2]
+        if tattoos and h.m_UV2 is not None and len(h.m_UV2): arr['uv2'] = np.array(h.m_UV2, np.float32).reshape(nv, -1)[:, :2]  # layout of the tattoo sheet
         for i, t in enumerate(tris): arr[f't{i}'] = np.array(t, np.int32).reshape(-1, 3)
         skinned = bool(M.m_BindPose) and h.m_BoneIndices is not None and len(h.m_BoneIndices)
         if skinned:
@@ -543,8 +547,22 @@ def build_character(JOB, assets):
         A = {'grip': GRIP, 'fps': 30, 'frames': nf, 'total': r[5], 'frame': JOB.get('frame') or 0, 'name': requested_clip, 'tracks': {str(k): v for k, v in tracks.items()}}
         print('anim', requested_clip, nf, 'frames', len(tracks), 'tracks', flush=True)
 
+    scene = {'nodes': nodes, 'mats': mats, 'character': True, 'anim': A}
+    if skin_color: scene['skin'] = skin_color
+    if tattoos:
+        kept = preview_textures and preview_textures / f"tattoo_sheet_{JOB['gender']}.png"
+        if kept and kept.is_file():
+            from PIL import Image
+            sheet = Image.open(kept)
+        else:
+            sheet = look_tool.sheet_texture(JOB['gender'], assets.parts, lambda cab: SF.get(cab) or assets.environment.find_file(cab)).read().image
+            if kept:
+                temp = kept.with_suffix(f'.{os.getpid()}.writing'); sheet.save(temp, format='PNG', compress_level=1); temp.replace(kept)
+        scene['tattoo'] = look_tool.save_sheets(sheet, tattoos, od, 2048 if preview_textures else None)
+        print('tattoos', sorted(tattoos), flush=True)
+
     with open(os.path.join(od, 'scene.json'), 'w', encoding='utf-8') as output:
-        json.dump({'nodes': nodes, 'mats': mats, 'character': True, 'anim': A}, output)
+        json.dump(scene, output)
     print('done nodes', len(nodes), 'meshes', len(meshes), 'mats', len(mats), f'{time.time()-t0:.0f}s', flush=True)
 
 

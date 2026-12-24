@@ -291,6 +291,34 @@ public sealed class OrbitView : Grid
         return model;
     }
 
+    // Every frame of a scrubbed animation uses the same large tattoo picture: load it once.
+    static readonly Dictionary<string, BitmapImage> inks = new();
+
+    static BitmapImage LoadTexture(string texture)
+    {
+        bool ink = texture.EndsWith("_ink.png", StringComparison.Ordinal);
+        lock (inks)
+        {
+            if (ink && inks.TryGetValue(texture, out var known))
+                return known;
+            var image = new BitmapImage();
+            image.BeginInit();
+            image.CacheOption = BitmapCacheOption.OnLoad;
+            if (!ink)
+                image.DecodePixelWidth = 768;
+            image.UriSource = new Uri(texture);
+            image.EndInit();
+            image.Freeze();
+            if (ink)
+            {
+                if (inks.Count >= 4)
+                    inks.Clear();
+                inks[texture] = image;
+            }
+            return image;
+        }
+    }
+
     static Material PreviewMaterial(string texture, Color color, double opacity)
     {
         Brush brush = new SolidColorBrush(color);
@@ -298,13 +326,7 @@ public sealed class OrbitView : Grid
         {
             try
             {
-                var image = new BitmapImage();
-                image.BeginInit();
-                image.CacheOption = BitmapCacheOption.OnLoad;
-                image.DecodePixelWidth = 768;
-                image.UriSource = new Uri(texture);
-                image.EndInit();
-                image.Freeze();
+                var image = LoadTexture(texture);
                 brush = new ImageBrush(image) { ViewportUnits = BrushMappingMode.Absolute,
                     Viewport = new Rect(0, 0, 1, 1), Stretch = Stretch.Fill, TileMode = TileMode.Tile };
             }
