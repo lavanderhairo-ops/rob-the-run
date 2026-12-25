@@ -188,6 +188,11 @@ def build_character(JOB, assets):
     for pid in JOB['parts']:
         p = assets.parts[pid]
         need.update([p['bundle']] if lazy else assets.deps.get(p['bundle'], [p['bundle']]))
+    default_head = None
+    if not any(assets.parts[pid]['slot'] == 'head' for pid in JOB['parts']):
+        name = {'m': 'head_1', 'f': 'f_head_1'}[JOB['gender']]
+        default_head = next((p for p in assets.parts.values() if p['slot'] == 'head' and p['name'] == name), None)
+        if default_head: need.update([default_head['bundle']] if lazy else assets.deps.get(default_head['bundle'], [default_head['bundle']]))
     gun = None
     if JOB.get('gun'):
         gun = assets.items[JOB['gun']]
@@ -336,6 +341,16 @@ def build_character(JOB, assets):
                 r = rec(c.read())
                 if r: return r
         return rec(comp(root_go, 'Transform'))
+
+
+    # FACT: the woman's default head has no brow material in the game's prefab (the game sets it at run time) = white blocks.
+    # Head 1 is the same face: take its brow material.
+    bare = [n for n in nodes if 'mesh' in n and 'eyebrow' in n['name'].lower() and not any(n['mats'])]
+    if bare and default_head:
+        o = by_id(default_head['id']); brows = resolve(o.assets_file, o.read_typetree().get('BrowsMaterial'))
+        if brows:
+            for n in bare: n['mats'] = [mat_obj(brows.read())]
+        else: print('no brow material for the default head', flush=True)
 
 
     BONES = find_bones()
