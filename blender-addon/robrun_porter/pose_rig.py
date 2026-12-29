@@ -104,7 +104,7 @@ def make_tablet(ao, meshes, centre):
         col.objects.link(ob); ob.parent = ao; ob.parent_type = 'BONE'; ob.parent_bone = bone
         bpy.context.view_layer.update(); ob.matrix_world = ao.matrix_world @ M
         ob.hide_render = True; ob.hide_select = True; ob['rr tablet'] = 1
-        for k in ('visible_shadow', 'visible_diffuse', 'visible_glossy'): setattr(ob, k, False)
+        ui.unseen(ob)
     T = Matrix.Translation(centre)
     tab = bpy.data.objects.new('tablet', me); place(tab, 'face panel', T)
     link = bpy.data.objects.new('face link', bpy.data.meshes.new('face link')); place(link, 'M_head_1_jnt', Matrix.Identity(4)); link.hide_viewport = True

@@ -1,4 +1,4 @@
-bl_info = {"name": "Rob The Run", "author": "Ilm", "version": (0, 7, 0), "blender": (4, 2, 0),
+bl_info = {"name": "Rob The Run", "author": "Ilm", "version": (0, 7, 1), "blender": (4, 2, 0),
            "location": "3D View > Sidebar > Rob Run",
            "category": "Import-Export", "description": "Receives Rob Run models and characters from the Rob The Run app"}
 
@@ -394,6 +394,11 @@ class RRP_PT_panel(bpy.types.Panel):
 
     def draw(self, context):
         col = self.layout.column()
+        rigs = pose_rig_ui.tablet_rigs(context)
+        if rigs:
+            shown = any(r.data.collections['face'].is_visible for r in rigs)
+            row = col.row(); row.scale_y = 1.4
+            row.operator('rrpose.tablets', text='Hide face tablets' if shown else 'Show face tablets', icon='HIDE_OFF' if shown else 'HIDE_ON'); col.separator()
         col.label(text='Listening for the app' if STATE['listening'] else 'Not listening',
                   icon='CHECKMARK' if STATE['listening'] else 'ERROR')
         if STATE['last']: col.label(text='Last import: ' + STATE['last'])

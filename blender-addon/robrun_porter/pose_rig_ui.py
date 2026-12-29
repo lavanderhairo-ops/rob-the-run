@@ -93,7 +93,7 @@ def bend_error(ao, a, b, c, ctrl, G):
 
 
 def pose_of(ao):
-    return {p.name: p.matrix.copy() for p in ao.pose.bones if p.name.endswith('_jnt') or p.name == 'Player_Man'}
+    return {p.name: p.matrix.copy() for p in ao.pose.bones if p.name.endswith('_jnt') or p.name in ('Player_Man', 'WeaponSubJoint')}
 
 
 def match_limb(ao, G, side, arm, ik=True, fk=True):
@@ -340,9 +340,20 @@ def rrpose_mirror_forget(*_):
         if ao.type == 'ARMATURE' and mirrors(ao): seen(ao)
 
 
+def unseen(ob):
+    """Cycles never shows it, also not in the rendered viewport. Solid view still does."""
+    for k in ('camera', 'diffuse', 'glossy', 'transmission', 'volume_scatter', 'shadow'): setattr(ob, 'visible_' + k, False)
+
+
+@bpy.app.handlers.persistent
+def rrpose_tablets_unseen(*_):
+    for ob in bpy.data.objects:  # rigs made before the tablet was hidden from the rendered viewport
+        if ob.get('rr tablet') and ob.visible_camera and ob.library is None: unseen(ob)
+
+
 def handlers(on=True):
     H = bpy.app.handlers
-    for lst, f in ((H.depsgraph_update_post, rrpose_mirror), (H.undo_post, rrpose_mirror_forget), (H.redo_post, rrpose_mirror_forget), (H.load_post, rrpose_mirror_forget)):
+    for lst, f in ((H.depsgraph_update_post, rrpose_mirror), (H.undo_post, rrpose_mirror_forget), (H.redo_post, rrpose_mirror_forget), (H.load_post, rrpose_mirror_forget), (H.load_post, rrpose_tablets_unseen)):
         for x in [x for x in lst if x.__name__ == f.__name__]: lst.remove(x)
         if on: lst.append(f)
 
@@ -440,13 +451,34 @@ class RRPOSE_OT_mirror(Base, bpy.types.Operator):
         ao.update_tag(); upd(); return {'FINISHED'}
 
 
+def show_tablet(ao, on):
+    ao.data.collections['face'].is_visible = on
+    for o in ao.children:
+        if o.get('rr tablet') and o.type == 'MESH' and len(o.modifiers) + len(o.data.polygons): o.hide_viewport = not on
+
+
+def tablet_rigs(context):
+    return [o for o in context.scene.objects if o.type == 'ARMATURE' and o.get('rr pose rig') and not o.data.library and 'face' in o.data.collections]
+
+
 class RRPOSE_OT_tablet(Base, bpy.types.Operator):
-    bl_idname = 'rrpose.tablet'; bl_label = 'Face'; bl_description = 'Show or hide the face tablet'
+    bl_idname = 'rrpose.tablet'; bl_label = 'Face tablet'; bl_description = 'Show or hide the face tablet of this character'
 
     def execute(self, context):
-        ao = rig_of(context); c = ao.data.collections['face']; c.is_visible = not c.is_visible
-        for o in ao.children:
-            if o.get('rr tablet') and o.type == 'MESH' and len(o.modifiers) + len(o.data.polygons): o.hide_viewport = not c.is_visible
+        ao = rig_of(context); show_tablet(ao, not ao.data.collections['face'].is_visible)
+        return {'FINISHED'}
+
+
+class RRPOSE_OT_tablets(bpy.types.Operator):
+    bl_idname = 'rrpose.tablets'; bl_label = 'Hide or show face tablets'; bl_options = {'REGISTER', 'UNDO'}
+    bl_description = 'Hide or show the face tablets of all characters in the scene, with their face controls'
+
+    @classmethod
+    def poll(cls, context): return bool(tablet_rigs(context))
+
+    def execute(self, context):
+        rigs = tablet_rigs(context); on = not any(r.data.collections['face'].is_visible for r in rigs)
+        for r in rigs: show_tablet(r, on)
         return {'FINISHED'}
 
 
@@ -492,7 +524,7 @@ class RRPOSE_PT_panel(bpy.types.Panel):
         for c in ao.data.collections:
             if c.name in ('game bones', 'mechanism'): continue
             if c.name == 'gun' and not ao.get('has gun'): continue
-            if c.name == 'face': g.operator('rrpose.tablet', text='Face', depress=c.is_visible)
+            if c.name == 'face': g.operator('rrpose.tablet', text='Face tablet', depress=c.is_visible)
             else: g.prop(c, 'is_visible', text=c.name.capitalize(), toggle=True)
         col.separator(); col.label(text='Face')
         g = col.grid_flow(columns=3, align=True)
@@ -521,7 +553,7 @@ class RRPOSE_PT_panel(bpy.types.Panel):
         for w in ('selected', 'body', 'face', 'all'): row.operator('rrpose.reset', text=w.capitalize()).what = w
 
 
-CLASSES = (RRPOSE_OT_mode, RRPOSE_OT_tablet, RRPOSE_OT_face, RRPOSE_OT_hand, RRPOSE_OT_switch, RRPOSE_OT_space, RRPOSE_OT_mirror, RRPOSE_OT_reset, RRPOSE_PT_panel)
+CLASSES = (RRPOSE_OT_mode, RRPOSE_OT_tablet, RRPOSE_OT_tablets, RRPOSE_OT_face, RRPOSE_OT_hand, RRPOSE_OT_switch, RRPOSE_OT_space, RRPOSE_OT_mirror, RRPOSE_OT_reset, RRPOSE_PT_panel)
 
 
 def register():
