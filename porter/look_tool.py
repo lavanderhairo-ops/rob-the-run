@@ -131,7 +131,7 @@ def skin_mask(base, mask, head):
     q = lin[..., 1] / np.maximum(lin[..., 0], 1e-5)
     w = lin[..., 2] / np.maximum(lin[..., 1], 1e-5)
     out = ramp(mask, .3, .6) * (1 - ramp(q, .92, .98))
-    return out if head else out * ramp(q, .2, .32) * ramp(w, .35, .5)
+    return out if head else out * ramp(q, .17, .22) * ramp(w, .35, .5)
 
 
 def is_skin(name, mat):

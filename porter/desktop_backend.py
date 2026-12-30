@@ -290,7 +290,7 @@ def prepare(source, cache, action, payload, build_preview=None):
         fingerprint = hashlib.sha256(json.dumps(job, sort_keys=True).encode()).hexdigest()[:16]
         want_preview = action != "character-export"
         fast_preview = action in ("character-preview", "character-preview-legacy")
-        prefix = {"character-preview": "character_preview_v5_", "character-preview-legacy": "character_preview_v2_",
+        prefix = {"character-preview": "character_preview_v6_", "character-preview-legacy": "character_preview_v2_",
                   "character-export": "character_v4_"}
         folder = out / (prefix.get(action, "character_v1_") + fingerprint)
         if not ((folder / ".complete").is_file() and (folder / "scene.json").is_file()):

@@ -1186,7 +1186,7 @@ def _ramp(x, a, b):
 def _skin_gate(lin, al):
     """How much of each pixel is skin. The mask alone also covers cloth at cuffs and collars, teeth and eyes."""
     r, g, b = (lin[..., i] for i in range(3)); q = g / np.maximum(r, 1e-5); w = b / np.maximum(g, 1e-5)
-    return _ramp(al, 0.3, 0.6) * _ramp(q, 0.2, 0.32) * (1 - _ramp(q, 0.92, 0.98)) * _ramp(w, 0.35, 0.5)  # last one: yellow and orange cloth
+    return _ramp(al, 0.3, 0.6) * _ramp(q, 0.17, 0.22) * (1 - _ramp(q, 0.92, 0.98)) * _ramp(w, 0.35, 0.5)  # red fingertips start at q = .22, orange cloth ends at .16; last one: yellow cloth
 
 
 def _join_tone(m, meshes, lin, gate):
@@ -1256,7 +1256,7 @@ def unify_skin(meshes, colour=None, tattoo=None):
         q = math('DIVIDE', sep.outputs[1], sep.outputs[0]); w = math('DIVIDE', sep.outputs[2], sep.outputs[1])
         fac = ramp(msa.outputs['Alpha'], 0.3, 0.6); no_eye = math('SUBTRACT', 1.0, _attr(nt, 'rr_eye')); bare = math('MULTIPLY', fac, no_eye)
         face = math('MULTIPLY', bare, ramp(q, 0.92, 0.98, True))  # with the lips, which RR skin leaves out; without teeth
-        for x in (ramp(q, 0.2, 0.32), ramp(q, 0.92, 0.98, True), ramp(w, 0.35, 0.5), no_eye): fac = math('MULTIPLY', fac, x)
+        for x in (ramp(q, 0.17, 0.22), ramp(q, 0.92, 0.98, True), ramp(w, 0.35, 0.5), no_eye): fac = math('MULTIPLY', fac, x)
         out = mix('MIX', fac, src, even.outputs[2]); out.name = 'RR skin'
         # FACT: the game multiplies the skin with the skin colour, then with the ink of the tattoos
         dye = N.new('ShaderNodeRGB'); dye.name = 'RR skin colour'; dye.label = 'Skin colour'; dye.outputs[0].default_value = srgb_lin(colour) if colour else (1, 1, 1, 1)
