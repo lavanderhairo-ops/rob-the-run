@@ -1,4 +1,4 @@
-bl_info = {"name": "Rob The Run", "author": "Ilm", "version": (0, 7, 2), "blender": (4, 2, 0),
+bl_info = {"name": "Rob The Run", "author": "Ilm", "version": (0, 7, 3), "blender": (4, 2, 0),
            "location": "3D View > Sidebar > Rob Run",
            "category": "Import-Export", "description": "Receives Rob Run models and characters from the Rob The Run app"}
 
@@ -244,6 +244,8 @@ def _tick():
             STATE['error'] = str(e)[:200]; traceback.print_exc()
         try: _redraw()
         except Exception: pass
+    try: pose_rig_ui.tablets_watch()
+    except Exception: traceback.print_exc()
     return 0.25
 
 

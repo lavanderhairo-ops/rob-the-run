@@ -367,20 +367,40 @@ def rrpose_mirror_forget(*_):
         if ao.type == 'ARMATURE' and mirrors(ao): seen(ao)
 
 
+TABLETS = {'camera': None}  # whether the camera rays see the tablets now; None = look at every object again
+
+
 def unseen(ob):
-    """Cycles never shows it, also not in the rendered viewport. Solid view still does."""
-    for k in ('camera', 'diffuse', 'glossy', 'transmission', 'volume_scatter', 'shadow'): setattr(ob, 'visible_' + k, False)
+    """Never in reflections, light or shadows. The camera sees it until a viewport goes to Rendered (tablets_watch)."""
+    for k in ('diffuse', 'glossy', 'transmission', 'volume_scatter', 'shadow'): setattr(ob, 'visible_' + k, False)
+    TABLETS['camera'] = None
+
+
+def tablets_watch():
+    """EEVEE also draws Material Preview, and Blender has one camera switch for both: off only while a viewport is Rendered.
+    Final renders never show the tablets (hide_render)."""
+    if bpy.app.is_job_running('RENDER'): return
+    see = not any(a.type == 'VIEW_3D' and a.spaces.active.shading.type == 'RENDERED' for w in bpy.context.window_manager.windows for a in w.screen.areas)
+    if see == TABLETS['camera']: return
+    for ob in bpy.data.objects:
+        if ob.get('rr tablet') and ob.library is None and ob.visible_camera != see: ob.visible_camera = see
+    TABLETS['camera'] = see
 
 
 @bpy.app.handlers.persistent
 def rrpose_tablets_unseen(*_):
     for ob in bpy.data.objects:  # rigs made before the tablet was hidden from the rendered viewport
-        if ob.get('rr tablet') and ob.visible_camera and ob.library is None: unseen(ob)
+        if ob.get('rr tablet') and ob.visible_shadow + ob.visible_transmission and ob.library is None: unseen(ob)
+    TABLETS['camera'] = None
+
+
+@bpy.app.handlers.persistent
+def rrpose_tablets_again(*_): TABLETS['camera'] = None  # undo brings back the old switch
 
 
 def handlers(on=True):
     H = bpy.app.handlers
-    for lst, f in ((H.depsgraph_update_post, rrpose_mirror), (H.undo_post, rrpose_mirror_forget), (H.redo_post, rrpose_mirror_forget), (H.load_post, rrpose_mirror_forget), (H.load_post, rrpose_tablets_unseen)):
+    for lst, f in ((H.depsgraph_update_post, rrpose_mirror), (H.undo_post, rrpose_mirror_forget), (H.redo_post, rrpose_mirror_forget), (H.load_post, rrpose_mirror_forget), (H.load_post, rrpose_tablets_unseen), (H.undo_post, rrpose_tablets_again), (H.redo_post, rrpose_tablets_again)):
         for x in [x for x in lst if x.__name__ == f.__name__]: lst.remove(x)
         if on: lst.append(f)
 
