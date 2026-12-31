@@ -16,61 +16,398 @@ def trs(n):
 
 def load_img(d, f):
     p = os.path.join(d, f)
-    return bpy.data.images.load(p, check_existing=True) if os.path.exists(p) else None
+    if not os.path.exists(p): return None
+    im = bpy.data.images.load(p, check_existing=True)
+    im.alpha_mode = 'CHANNEL_PACKED'  # alpha is often a mask of its own: as real transparency it turned the colour black where it is 0
+    return im
 
 def srgb_lin(c):
     return [(x / 12.92 if x <= 0.04045 else ((x + 0.055) / 1.055) ** 2.4) for x in c[:3]] + [1.0]
 
+def _tidy(nt):
+    """Node columns by distance from the output, so nothing lies on top of each other."""
+    out = next((n for n in nt.nodes if n.type == 'OUTPUT_MATERIAL'), None); order, seen = [], set()
+    def visit(n):
+        if n in seen: return
+        seen.add(n)
+        for s in n.inputs:
+            for l in s.links: visit(l.from_node)
+        order.append(n)
+    if out: visit(out)
+    depth = {out: 0}
+    for n in reversed(order):
+        for s in n.inputs:
+            for l in s.links: depth[l.from_node] = max(depth.get(l.from_node, 0), depth[n] + 1)
+    col = {}
+    for n in nt.nodes:
+        k = depth.get(n, 0); y = col.get(k, 400); n.location = (400 - 260 * k, y)
+        col[k] = y - {'TEX_IMAGE': 320, 'BSDF_PRINCIPLED': 700, 'MIX': 240, 'NORMAL_MAP': 200}.get(n.type, 190)
+
+def _uv(nt, name, st=(1, 1, 0, 0)):
+    """UV layout by name, scaled and moved like the game's xy * scale + offset."""
+    u = nt.nodes.new('ShaderNodeUVMap'); u.uv_map = name
+    if tuple(st) == (1, 1, 0, 0): return u.outputs[0]
+    m = nt.nodes.new('ShaderNodeVectorMath'); m.operation = 'MULTIPLY_ADD'; nt.links.new(u.outputs[0], m.inputs[0])
+    m.inputs[1].default_value = (st[0], st[1], 1); m.inputs[2].default_value = (st[2], st[3], 0); return m.outputs[0]
+
+def _picture(nt, d, f, uv, data=False, sharp=False):
+    im = load_img(d, f) if f else None
+    if not im: return None
+    if data and not im.get('rr_how', 'L').startswith('S'): im.colorspace_settings.name = 'Non-Color'
+    n = nt.nodes.new('ShaderNodeTexImage'); n.image = im; nt.links.new(uv, n.inputs[0])
+    if sharp: n.interpolation = 'Closest'
+    return n
+
+def _zones(nt):
+    vc = nt.nodes.new('ShaderNodeAttribute'); vc.attribute_name = 'VC'; vc.label = 'Paint zones'
+    sp = nt.nodes.new('ShaderNodeSeparateColor'); nt.links.new(vc.outputs['Color'], sp.inputs['Color'])
+    return sp.outputs[0], sp.outputs[1], sp.outputs[2], vc.outputs['Alpha']
+
 def car_paint(d, md, m):
-    # Vertex-colour zones, same rule as the app preview (desktop_backend.paint_zones):
-    # paint = R in [0.7, 0.9) and B >= 0.5 -> _MainColor; chrome = B in [0.7, 0.9) -> _AntichromeColor;
-    # everything else (tyres, rims, plastics, engine, lights) keeps the base texture.
-    nt = m.node_tree; bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'); L = nt.links.new
-    col, t = md['col'], md['tex']
-    vc = nt.nodes.new('ShaderNodeAttribute'); vc.attribute_name = 'VC'; vc.location = (-1400, 0)
-    sp = nt.nodes.new('ShaderNodeSeparateColor'); sp.location = (-1200, 0); L(vc.outputs['Color'], sp.inputs['Color'])
-    y = [0]
-    def math(op, a, b):
-        n = nt.nodes.new('ShaderNodeMath'); n.operation = op; n.location = (-1000, 300 - 120 * y[0]); y[0] += 1
-        for k, v in ((0, a), (1, b)):
-            if isinstance(v, (int, float)): n.inputs[k].default_value = v
-            else: L(v, n.inputs[k])
-        return n.outputs[0]
-    R, B = sp.outputs[0], sp.outputs[2]
-    paint = math('MULTIPLY', math('MULTIPLY', math('GREATER_THAN', R, 0.7), math('LESS_THAN', R, 0.9)), math('GREATER_THAN', B, 0.5))
-    chrome = math('MULTIPLY', math('MULTIPLY', math('GREATER_THAN', B, 0.7), math('LESS_THAN', B, 0.9)), math('SUBTRACT', 1.0, paint))
-    def mix(a, b, fac, x):
-        n = nt.nodes.new('ShaderNodeMix'); n.data_type = 'RGBA'; n.location = (x, 200)
-        L(fac, n.inputs['Factor'])
-        for k, v in ((6, a), (7, b)):
-            if isinstance(v, list): n.inputs[k].default_value = v
-            else: L(v, n.inputs[k])
-        return n.outputs[2]
-    base = t.get('_BaseMap'); im = load_img(d, base) if base else None
-    rest = [0.2, 0.2, 0.2, 1.0]
-    if im:
-        tx = nt.nodes.new('ShaderNodeTexImage'); tx.image = im; tx.location = (-1000, 600); rest = tx.outputs['Color']
-    disk = math('MULTIPLY', math('GREATER_THAN', R, 0.9), math('LESS_THAN', B, 0.1))  # rims: (1, 1, 0) zone
-    if not isinstance(rest, list):
-        dk = nt.nodes.new('ShaderNodeMix'); dk.data_type = 'RGBA'; dk.blend_type = 'MULTIPLY'; dk.location = (-800, 600)
-        L(disk, dk.inputs['Factor']); L(rest, dk.inputs[6]); dk.inputs[7].default_value = srgb_lin(col['_DiskColor'])
-        rest = dk.outputs[2]
-    body = srgb_lin(col['_MainColor'])
-    c = mix(rest, body, paint, -600)
-    pim = load_img(d, t['_PrintMap']) if t.get('_PrintMap') else None  # FACT: _UsingPrint material, print laid out on UV3
-    if pim:  # police livery; colours taken as-is from the print (INFERENCE: game's print mask not known)
-        uvn = nt.nodes.new('ShaderNodeUVMap'); uvn.uv_map = 'UV3'; uvn.location = (-1600, 900)
-        pt = nt.nodes.new('ShaderNodeTexImage'); pt.image = pim; pt.location = (-1400, 900); L(uvn.outputs[0], pt.inputs[0])
-        G = sp.outputs[1]
-        panel = math('MULTIPLY', math('MULTIPLY', math('GREATER_THAN', R, 0.7), math('GREATER_THAN', G, 0.7)), math('GREATER_THAN', B, 0.7))
-        c = mix(c, pt.outputs['Color'], panel, -500)
-    c = mix(c, srgb_lin(col.get('_AntichromeColor', [0.1] * 3)), chrome, -400)
-    L(c, bsdf.inputs['Base Color'])
-    rough = math('SUBTRACT', 0.6, math('MULTIPLY', paint, 0.35))  # glossy paint, duller rest
-    L(rough, bsdf.inputs['Roughness'])
-    L(chrome, bsdf.inputs['Metallic'])
-    if 'Coat Weight' in bsdf.inputs: L(paint, bsdf.inputs['Coat Weight'])
+    """FACT: written after the game's own shader (Kefir_Vehicle_Paint). Vertex colours say what each spot is:
+    R .8 body paint, R 0 second colour, G .8 mouldings, G 0 cabin, B .8 chrome trim, B 0 rims, all 1 = the texture itself
+    (tyres, plastics, engine, grille); vertex alpha is baked shading. The print goes on body paint only, where its alpha allows.
+    Left out: dust, wetness, metal flakes and lit lamps, which the game drives while playing."""
+    nt = m.node_tree; bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'); K = nt.links.new
+    M, V, scale, mix, step = _node_kit(nt)
+    col, t, num = md['col'], md['tex'], md.get('num', {})
+    f = lambda k, v: num.get(k, v)
+    rgb = lambda k, v=(1, 1, 1): srgb_lin(col.get(k) or v)
+    grey = lambda v: _grey(nt, v)
+    R, G, B, shade = _zones(nt)
+    near = lambda x, v: M('MAXIMUM', M('SUBTRACT', 1.0, M('ABSOLUTE', M('MULTIPLY', M('SUBTRACT', x, v), 255.0))), 0.0)
+    trim, chrome, cabin, rim = near(G, 0.8), near(B, 0.8), near(G, 0.0), near(B, 0.0)
+    hull = M('MULTIPLY', M('SUBTRACT', 1.0, R), 5.0, clamp=True)
+    if f('_MoldingsFromHull', 0): hull = M('ADD', hull, trim, clamp=True)
+    second = M('MULTIPLY_ADD', R, -1.25, 1.0, clamp=True)
+    other = M('SUBTRACT', 1.0, hull); plain = M('SUBTRACT', M('SUBTRACT', other, cabin), rim, clamp=True)
+    uv0 = _uv(nt, 'UV0')
+    paint = mix(second, rgb('_MainColor'), rgb('_SubColor', col.get('_MainColor')))
+    c = mix(hull, (0, 0, 0, 1), paint); cover = None
+    pt = _picture(nt, d, t.get('_PrintMap'), _uv(nt, 'UV3', [*(col.get('_PrintOffset') or (0, 0, 1, 1))[2:], *(col.get('_PrintOffset') or (0, 0, 1, 1))[:2]])) if f('_UsingPrint', 1) else None
+    if pt:
+        area = 1.0 if f('_ApplyPrintWithoutMask', 0) else M('SUBTRACT', hull, second, clamp=True) if f('_ApplyPrintOnSubcolor', 0) else hull
+        cover = M('MULTIPLY', area, pt.outputs['Alpha']); c = mix(cover, c, pt.outputs['Color'])
+    if f('_UseFresnel', 1) and any(f(k, 0) for k in ('_FresnelAdd', '_FresnelMultiply', '_FresnelReplace')):  # sheen towards the edges
+        fc = rgb('_FresnelColor'); lw = nt.nodes.new('ShaderNodeLayerWeight'); lw.inputs[0].default_value = 0.5
+        edge = M('MULTIPLY', M('POWER', lw.outputs['Facing'], f('_FresnelPower', 1)), hull); goal = None
+        for key, val in (('_FresnelAdd', lambda: mix(1.0, c, fc, 'ADD')), ('_FresnelReplace', lambda: fc), ('_FresnelMultiply', lambda: mix(1.0, c, fc, 'MULTIPLY'))):
+            if f(key, 0): goal = val() if goal is None else mix(1.0, goal, val(), 'ADD')
+        c = mix(edge, c, goal)
+    bt = _picture(nt, d, t.get('_BaseMap'), uv0); base = bt.outputs['Color'] if bt else (1, 1, 1, 1)
+    look = mix(1.0, base, grey(plain), 'MULTIPLY')
+    if bt: look = mix(bt.outputs['Alpha'], scale(base, f('_LightsTint', 1)), look)  # alpha marks the lamps, which have their own tint
+    if cover is not None: look = mix(cover, look, (0, 0, 0, 1))
+    c = mix(1.0, c, look, 'ADD')
+    c = mix(rim, c, rgb('_DiskColor', (.717, .717, .717)))
+    tile = f('_InteriorTile', 1); it = _picture(nt, d, t.get('_Interior_Map') or t.get('_InteriorMap'), _uv(nt, 'UV1', (tile, tile, 0, 0)))
+    inside = base if f('_InteriorMode', 0) else it.outputs['Color'] if it else (1, 1, 1, 1)
+    c = mix(cabin, c, mix(1.0, inside, rgb('_InteriorColor'), 'MULTIPLY'))
+    c = mix(chrome, c, mix(1.0, c, rgb('_AntichromeColor'), 'MULTIPLY'))
+    mk = _picture(nt, d, t.get('_MaskMap'), uv0, data=True); ao = shade
+    if mk:
+        ms = nt.nodes.new('ShaderNodeSeparateColor'); K(mk.outputs['Color'], ms.inputs[0]); ao = M('MULTIPLY', shade, ms.outputs[1])
+    def part(ch, hull_v, rim_v, chrome_f, cabin_f):  # metal and smoothness: the mask map, but paint and rims have their own value
+        x = M('MULTIPLY', ms.outputs[ch], M('SUBTRACT', other, rim, clamp=True)) if mk else 0.0
+        x = M('ADD', M('MULTIPLY', rim, rim_v), M('MULTIPLY_ADD', hull, hull_v, x), clamp=True)
+        x = M('MULTIPLY', x, M('MULTIPLY_ADD', chrome, chrome_f - 1, 1.0))
+        return M('MULTIPLY', x, M('MULTIPLY_ADD', cabin, cabin_f - 1, 1.0))
+    metal = part(0, f('_HullMetalic', .4), f('_DiskMetalic', .5), f('_AntichromeMetalic', 1), f('_InteriorMetalic', 1))
+    smooth = part(2, f('_HullSmoothness', .6), f('_DiskSmoothness', .5), f('_AntichromeSmoothness', 1), f('_InteriorSmoothness', 1))
+    nz = _picture(nt, d, t.get('_NoisesMap'), _uv(nt, 'UV1', col.get('_ScuffsTilingOffset') or (10, 10, 0, 0)), data=True)
+    if nz and f('_ScuffsBlend', 0) > 0:  # fine scratches dull the paint
+        ns = nt.nodes.new('ShaderNodeSeparateColor'); K(nz.outputs['Color'], ns.inputs[0])
+        worn = step(M('ADD', ns.outputs[1], f('_ScuffsIntensity', 1), clamp=True), f('_ScuffValueMin', 0), f('_ScuffValueMax', 1))
+        worn = M('MULTIPLY', worn, M('MAXIMUM', hull, f('_ScuffsBesidesHull', 0)))
+        smooth = M('MULTIPLY_ADD', worn, -f('_ScuffsBlend', 0), smooth, clamp=True)
+        if (a := (col.get('_ScurffColor') or (0, 0, 0, 0))[3]) > 0: c = mix(M('MULTIPLY', worn, a), c, rgb('_ScurffColor'))
+    K(mix(1.0, c, grey(ao), 'MULTIPLY'), bsdf.inputs['Base Color'])  # Blender has no slot for baked shading
+    K(metal, bsdf.inputs['Metallic']); K(M('SUBTRACT', 1.0, smooth, clamp=True), bsdf.inputs['Roughness'])
+    if f('_HullClearCoat', 0) > 0:
+        K(M('MULTIPLY', hull, f('_HullClearCoat', 0)), bsdf.inputs['Coat Weight']); bsdf.inputs['Coat Roughness'].default_value = 1 - f('_HullCoatSmoothness', 1)
+    if t.get('_BumpMap'): _bumps(d, md, nt, bsdf, t['_BumpMap'])
+    cut = _picture(nt, d, t.get('_BaseMap'), uv0, sharp=True)
+    if cut: K(M('GREATER_THAN', M('ABSOLUTE', M('SUBTRACT', cut.outputs['Alpha'], 0.2)), max(f('_AlphaClipAccuracyError', 0), 0.001)), bsdf.inputs['Alpha'])  # alpha .2 = a hole
+    m.diffuse_color = (*rgb('_MainColor')[:3], 1); _tidy(nt)
     return m
+
+def _grey(nt, v):
+    n = nt.nodes.new('ShaderNodeCombineColor')
+    for s in n.inputs: nt.links.new(v, s)
+    return n.outputs[0]
+
+def car_glass(md, m):
+    """FACT: Kefir_Vehicle_Glass. Vertex colours: B 0 rear windows, B .8 front windows, G .8 front lamps, G 0 rear lamps, R 0 frames."""
+    nt = m.node_tree; bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'); K = nt.links.new
+    M, V, scale, mix, step = _node_kit(nt); col, num = md['col'], md.get('num', {}); R, G, B, _ = _zones(nt)
+    c, a = (0, 0, 0, 1), 0.0
+    for x, key, low in ((B, '_BackGlassColor', 1), (B, '_FrontGlassColor', 0), (G, '_BackLightsGlassColor', 1), (G, '_FrontLightsGlassColor', 0)):
+        w0 = M('MULTIPLY_ADD', x, -1.25, 1.0, clamp=True)
+        w = w0 if low else M('SUBTRACT', M('MULTIPLY', M('SUBTRACT', 1.0, x), 5.0, clamp=True), w0)
+        v = col.get(key) or (.2, .2, .2, .6); c = mix(w, c, srgb_lin(v)); a = M('MULTIPLY_ADD', w, v[3], a)
+    frame = M('LESS_THAN', R, 1 / 255)
+    if num.get('_FramesUsingCustomColor'): c = mix(frame, c, srgb_lin(col.get('_FramesColor') or (0, 0, 0, 1)))
+    K(c, bsdf.inputs['Base Color']); K(M('MAXIMUM', a, frame, clamp=True), bsdf.inputs['Alpha'])
+    bsdf.inputs['Metallic'].default_value = num.get('_GlassMetalic', 0); bsdf.inputs['Roughness'].default_value = 1 - num.get('_GlassSmoothness', 1)
+    if hasattr(m, 'surface_render_method'): m.surface_render_method = 'BLENDED'
+    m.diffuse_color = (.1, .11, .12, .5); _tidy(nt)
+    return m
+
+SURFACES = ('Kefir/Kefir_Solid', 'Kefir_City_Solid_Mask_Blend', 'Kefir_Settlement_Blend', 'Kefir_Decor_WindAnimated', 'Kefir_Decor_PropsBreakAnimation', 'Kefir_Decor_Decal')
+
+
+def surface_kind(md):
+    """Which of the game's own surface formulas to rebuild, or None (older exports carry no settings)."""
+    sh = md.get('shader') or ''
+    if not md.get('num') or 'Glass' in sh: return None
+    return next((s for s in SURFACES if s in sh), None)
+
+
+def mesh_layers(md):
+    """Mesh data a material reads besides its first UV layout."""
+    sh, num, kind, out = md.get('shader') or '', md.get('num') or {}, surface_kind(md), set()
+    if 'Kefir_Vehicle' in sh or not sh and '_DiskColor' in md.get('col', {}): return {'UV1', 'UV3', 'VC'}
+    if k := other_kind(md): return OTHERS[k]
+    if kind == 'Kefir/Kefir_Solid' and num.get('_Mode') in (1, 2, 3) or kind in ('Kefir_Settlement_Blend', 'Kefir_Decor_Decal'): out.add('VC')
+    if num.get('_SupportEmission') or kind == 'Kefir_City_Solid_Mask_Blend' or kind == 'Kefir_Decor_WindAnimated' and '_EmissionMap' in md['tex']: out.add('UV2')
+    return out
+
+
+def game_surface(d, md, m, kind):
+    """FACT: walls, props and furniture, written after the game's own shaders. The mask map holds metal, smoothness, shading and
+    a tint mask; vertex colours and a noise picture lay a second painted layer over the first; tints, grunge and glow on top."""
+    nt = m.node_tree; bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'); K = nt.links.new
+    M, V, scale, mix, step = _node_kit(nt); col, t, num, st = md['col'], md['tex'], md['num'], md.get('st') or {}
+    f = lambda k, v=0.0: num.get(k, v)
+    rgb = lambda k: srgb_lin(col.get(k) or (1, 1, 1))
+    white = (1, 1, 1, 1); solid = kind == 'Kefir/Kefir_Solid'; mode = f('_Mode') if solid else 0
+    key = '_MainTex' if kind == 'Kefir_Decor_Decal' and '_MainTex' in t else '_BaseMap'
+    uv = _uv(nt, 'UV0', st.get(key) or col.get('_Base_Map_Tiling_Offset') or (1, 1, 0, 0))
+    def times(a, b):
+        if all(isinstance(x, (tuple, list)) for x in (a, b)): return tuple(x * y for x, y in zip(a, b))
+        for x, y in ((a, b), (b, a)):
+            if isinstance(x, (tuple, list)) and min(x[:3]) == 1: return y
+        return mix(1.0, a, b, 'MULTIPLY')
+    def blend(w, a, b): return a if not isinstance(w, bpy.types.NodeSocket) and w == 0 or a is b or (isinstance(a, (tuple, list)) and isinstance(b, (tuple, list)) and tuple(a) == tuple(b)) else mix(w, a, b)
+    def lerp(w, a, b): return M('ADD', M('MULTIPLY', M('SUBTRACT', b, a), w), a)
+    def by(x, v): return x if v == 1 else M('MULTIPLY', x, v)
+    def mask(k, missing):
+        n = _picture(nt, d, t.get(k), uv, data=True)
+        if not n: return (missing,) * 4
+        s = nt.nodes.new('ShaderNodeSeparateColor'); K(n.outputs['Color'], s.inputs[0]); return (*s.outputs, n.outputs['Alpha'])
+    zones = _zones(nt) if 'VC' in mesh_layers(md) else (1.0,) * 4
+    base = _picture(nt, d, t.get(key), uv); B, A = (base.outputs['Color'], base.outputs['Alpha']) if base else (white, 1.0)
+    ms = mask('_MaskMap', .5 if kind == 'Kefir_Decor_Decal' else 1.0 if solid or kind in ('Kefir_Settlement_Blend', 'Kefir_Decor_WindAnimated') else 0.0)
+    metal, smooth, tint = by(ms[0], f('_Metallic', 1)), by(ms[1], f('_Smoothness', 1)), rgb('_BaseColor')
+    normal = _normal(nt, d, t.get('_BumpMap'), uv); alpha = None
+    if solid:
+        if f('_SupportGrunge') and (g := _picture(nt, d, t.get('_GrungeMap'), _uv(nt, 'UV0', st.get('_GrungeMap') or (1, 1, 0, 0)), data=True)):
+            s = nt.nodes.new('ShaderNodeSeparateColor'); K(g.outputs['Color'], s.inputs[0]); w = s.outputs[0]; q = f('_GrungeSmoothness', .5)
+            tint = blend(w, tint, rgb('_GrungeColor'))
+            over = lerp(M('GREATER_THAN', smooth, .5), M('MULTIPLY', smooth, 2 * q), M('SUBTRACT', 1.0, M('MULTIPLY', M('SUBTRACT', 1.0, smooth), 2 * (1 - q))))
+            smooth = lerp(w, smooth, over)
+        two = rgb('_BaseColorSecondary')
+        if mode == 4:  # two tints with a mask each
+            c = blend(ms[2], B, times(B, tint)); c = blend(ms[3], c, times(c, two))
+        else:
+            c = times(B, blend(M('MULTIPLY', ms[3], zones[1]) if mode in (1, 2) and f('_BaseTints') > 1 else ms[3], tint, two))
+        if mode in (1, 2):
+            if mode == 2: B1, m1, n1 = B, (by(metal, f('_Layer1Metallic', 1)), by(smooth, f('_Layer1Smoothness', 1)), 0, ms[3]), None
+            else:
+                b1 = _picture(nt, d, t.get('_Layer1BaseMap'), uv); B1 = b1.outputs['Color'] if b1 else white
+                m1 = mask('_Layer1MaskMap', 1.0); n1 = _normal(nt, d, t.get('_Layer1BumpMap'), uv) or (.5, .5, 1, 1)
+            w1 = M('MULTIPLY', m1[3], zones[2]) if f('_Layer1Tints') > 1 else m1[3]
+            c1 = times(B1, blend(w1, rgb('_Layer1BaseColor'), rgb('_Layer1BaseColorSecondary')))
+            k = _spread(nt, d, t.get('_BlendNoise'), uv, f('_BlendNoiseScale', 1), zones[0], f('_BlendNoiseSmoothEdge1'), f('_BlendNoiseSmoothEdge2', 1), f('_BlendPower', 1))
+            c = blend(k, c, c1); metal, smooth = lerp(k, metal, m1[0]), lerp(k, smooth, m1[1])
+            if n1 is not None: normal = mix(k, normal or (.5, .5, 1, 1), n1)
+        if mode in (1, 2) and (how := f('_SupportVertexAColoring')):  # one more colour where the mesh's alpha is low
+            w = M('SUBTRACT', 1.0, zones[3]); vc, vm, vs = (*(col.get('_VertexAColor') or (0, 0, 0))[:3], 1), f('_VertexAMetallic'), f('_VertexASmoothness')
+            c = mix(w, c, times(c, vc) if how == 2 else mix(1.0, c, vc, 'ADD') if how == 3 else vc)
+            go = (lambda x, v: M('MULTIPLY', x, v)) if how == 2 else (lambda x, v: M('ADD', x, v, clamp=True)) if how == 3 else (lambda x, v: v)
+            metal, smooth = lerp(w, metal, go(metal, vm)), lerp(w, smooth, go(smooth, vs))
+        if mode == 3:  # painted straight with vertex colours
+            vc = nt.nodes.new('ShaderNodeAttribute'); vc.attribute_name = 'VC'; v = vc.outputs['Color']; how = f('_VertexPaintBlendMode')
+            if how == 2: c = mix(zones[3], mix(1.0, c, times(v, [x for x in (col.get('_VertexPaintTintColor') or white)[:3]] + [1]), 'ADD'), c)
+            else: c = mix(zones[3], c, mix(1.0, c, v, 'OVERLAY' if how == 1 else 'MULTIPLY'))
+    elif kind == 'Kefir_Settlement_Blend':
+        b1 = _picture(nt, d, t.get('_Layer1BaseMap'), uv); m1 = mask('_Layer1MaskMap', 1.0)
+        k = _spread(nt, d, t.get('_BlendNoise'), uv, f('_BlendNoiseScale', 1), zones[0], f('_BlendNoiseSmoothEdge1'), f('_BlendNoiseSmoothEdge2', 1), f('_BlendPower', 1))
+        c = blend(k, times(B, tint), times(b1.outputs['Color'] if b1 else white, rgb('_Layer1BaseColor')))
+        metal, smooth = lerp(k, ms[0], by(m1[0], f('_Layer1Metallic', 1))), lerp(k, ms[1], by(m1[1], f('_Layer1Smoothness', 1)))
+        normal = mix(k, normal or (.5, .5, 1, 1), _normal(nt, d, t.get('_Layer1BumpMap'), uv) or (.5, .5, 1, 1))
+        a = _spread(nt, d, t.get('_AlphaNoise'), uv, f('_AlphaNoiseScale', 1), zones[1], f('_AlphaNoiseSmoothEdge1'), f('_AlphaNoiseSmoothEdge2', 1), 1.0)
+        alpha = M('SUBTRACT', 1.0, M('MULTIPLY', M('SUBTRACT', 1.0, a) if f('_AlphaBlendType') else a, f('_AlphaPower', 1), clamp=True))
+    elif kind == 'Kefir_Decor_WindAnimated':
+        c = times(B, blend(ms[3], tint, rgb('_BaseColorSecondary')))
+    elif kind == 'Kefir_Decor_Decal':
+        vc = nt.nodes.new('ShaderNodeAttribute'); vc.attribute_name = 'VC'
+        c = mix(zones[3], B, mix(1.0, B, vc.outputs['Color'], 'MULTIPLY')); c = blend(ms[2], c, times(c, rgb('_BlendColor')))
+        alpha = M('MULTIPLY', M('MULTIPLY_ADD', M('SUBTRACT', A, .2176), f('_MaskContrast', 1), .2176), f('_Transparency', 1), clamp=True)
+        c = (B if c is B else c)
+    else:  # house walls and breakable props: two tints with a mask each
+        c = blend(ms[2], B, times(B, tint)); c = blend(ms[3], c, times(c, rgb('_Base_Color_A')))
+        if dm := _picture(nt, d, t.get('_Details_Mask'), _uv(nt, 'UV2'), data=True):  # dirt, damage and leaks, picked by the row of the second layout
+            s = nt.nodes.new('ShaderNodeSeparateXYZ'); K(_uv(nt, 'UV2'), s.inputs[0]); dc = rgb('_Damage_Color_1')
+            for lim, name in ((.25, '_Leaks_Color'), (.5, '_Damage_Color_2'), (.75, '_Dirt_Color')): dc = blend(M('GREATER_THAN', s.outputs[1], lim), dc, rgb(name))
+            q = nt.nodes.new('ShaderNodeSeparateColor'); K(dm.outputs['Color'], q.inputs[0]); w = None
+            for x, v in zip((*q.outputs, dm.outputs['Alpha']), col.get('_DetailMaskSelectedChannel') or (1, 0, 0, 0)):
+                if v: w = M('MULTIPLY', x, v) if w is None else M('MULTIPLY_ADD', x, v, w)
+            if w is not None: c = mix(w, c, blend(f('_BlendType'), dc, times(dc, c)))
+    put = lambda name, v: K(v, bsdf.inputs[name]) if isinstance(v, bpy.types.NodeSocket) else setattr(bsdf.inputs[name], 'default_value', v)
+    put('Base Color', c if isinstance(c, bpy.types.NodeSocket) else (*c[:3], 1)); put('Metallic', metal)
+    put('Roughness', M('SUBTRACT', 1.0, smooth, clamp=True) if isinstance(smooth, bpy.types.NodeSocket) else 1 - smooth)
+    if isinstance(normal, bpy.types.NodeSocket):
+        nm = nt.nodes.new('ShaderNodeNormalMap'); K(normal, nm.inputs['Color']); K(nm.outputs[0], bsdf.inputs['Normal'])
+    if alpha is None and base and (md.get('cutout') is not None or kind == 'Kefir_Decor_WindAnimated'): alpha = M('GREATER_THAN', A, md.get('cutout') or .5)
+    if alpha is not None: put('Alpha', alpha)
+    glow = col.get('_EmissionColor') or (0, 0, 0)
+    if (f('_SupportEmission') if solid else '_EmissionMap' in t) and max(glow[:3]) > 0:
+        e = _picture(nt, d, t.get('_EmissionMap'), _uv(nt, 'UV0' if kind == 'Kefir_Decor_PropsBreakAnimation' else 'UV2', st.get('_EmissionMap') or (1, 1, 0, 0)))
+        if e or solid:
+            top = max(1.0, *glow[:3]); put('Emission Color', times(e.outputs['Color'] if e else white, (*(x / top for x in glow[:3]), 1)))
+            bsdf.inputs['Emission Strength'].default_value = top * (f('_Emission', 1) if kind == 'Kefir_Decor_PropsBreakAnimation' else 1)
+    if '_BaseColor' in col: m.diffuse_color = rgb('_BaseColor')
+    _tidy(nt)
+    if is_foliage(md['shader'], md['name']): foliage_shading(m)
+    return m
+
+
+OTHERS = {'Kefir_Settlement_Road_New_Builder': {'UV1', 'UV2'}, 'Kefir_Settlement_Road': {'UV1', 'UV2', 'UV3', 'UV4', 'UV5'}, 'Kefir_City_Road': {'VC'}, 'Kefir_Decor_SkyscraperSurface': set(),
+          'Kefir_Decor_Transparent': {'UV1'}, 'Kefir_Decor_Glass_Interior': {'UV1', 'UV2', 'UV3'}, 'Kefir_Decor_Gradient_Linear': set(), 'Building_Decal_MaskSwitch': {'VC'}}
+
+
+def other_kind(md):
+    return next((k for k in OTHERS if k in (md.get('shader') or '')), None) if md.get('num') else None
+
+
+def other_surface(d, md, m, kind):
+    """FACT: roads, windows, glass, light cards and wall shadows, written after the game's own shaders (where not, it says so)."""
+    nt = m.node_tree; bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'); K = nt.links.new
+    M, V, scale, mix, step = _node_kit(nt); col, t, num, st = md['col'], md['tex'], md['num'], md.get('st') or {}
+    f = lambda k, v=0.0: num.get(k, v)
+    rgb = lambda k: srgb_lin(col.get(k) or (1, 1, 1, 1))
+    white, flat = (1, 1, 1, 1), (.5, .5, 1, 1)
+    def split(sock):
+        s = nt.nodes.new('ShaderNodeSeparateColor'); K(sock, s.inputs[0]); return s.outputs
+    def pic(k, uv, missing=white, data=False):
+        n = _picture(nt, d, t.get(k), uv, data); return (n.outputs['Color'], n.outputs['Alpha']) if n else (missing, missing[3])
+    def put(name, v):
+        if isinstance(v, bpy.types.NodeSocket): K(v, bsdf.inputs[name])
+        else: bsdf.inputs[name].default_value = v
+    def finish(c, ms=None, normal=None):
+        put('Base Color', c)
+        if ms is not None: s = split(ms); put('Metallic', s[0]); put('Roughness', M('SUBTRACT', 1.0, s[1], clamp=True))
+        if isinstance(normal, bpy.types.NodeSocket): nm = nt.nodes.new('ShaderNodeNormalMap'); K(normal, nm.inputs['Color']); K(nm.outputs[0], bsdf.inputs['Normal'])
+        _tidy(nt); return m
+    see_through = lambda: hasattr(m, 'surface_render_method') and setattr(m, 'surface_render_method', 'BLENDED')
+    world = lambda x, y: V('MULTIPLY', nt.nodes.new('ShaderNodeNewGeometry').outputs['Position'], (x, y, 0.0))
+    if kind == 'Kefir_Settlement_Road_New_Builder':  # five layers, picked by a splat picture with noisy edges
+        uv = _uv(nt, 'UV0'); sp, sa = pic('_SplatMap', _uv(nt, 'UV2'), (0, 0, 0, 0), True); sp = (*split(sp), sa) if isinstance(sp, bpy.types.NodeSocket) else (0.0,) * 4
+        c = mix(1.0, pic('_Layer0BaseMap', uv)[0], rgb('_Layer0Color'), 'MULTIPLY'); ms = pic('_Layer0MaskMap', uv, (0, 0, 1, 1), True)[0]; no = _normal(nt, d, t.get('_Layer0BumpMap'), uv) or flat
+        for i in (1, 2, 3, 4):
+            size = f(f'_Layer{i}SpaltMapNoiseTiling', 10) or 1; n, na = pic('_SplatMapNoiseMap', world(1 / size, 1 / size), white, True)
+            x = (*split(n), na)[i - 1 if i < 4 else 3] if isinstance(n, bpy.types.NodeSocket) else 1.0
+            q = f(f'_Layer{i}BlendNoiseContrast', 1); x = M('MULTIPLY_ADD', x, q, (1 - q) * .5, clamp=True)
+            e = sorted((f(f'_Layer{i}SplatSmoothstep0'), f(f'_Layer{i}SplatSmoothstep1', 1)))
+            k = M('DIVIDE', M('SUBTRACT', M('ADD', sp[i - 1], e[1]), x), (e[1] - e[0]) or 1e-4, clamp=True)
+            k = M('MULTIPLY', M('MULTIPLY', k, k), M('MULTIPLY_ADD', k, -2.0, 3.0)); u = _uv(nt, 'UV1') if i == 4 else uv
+            c = mix(k, c, mix(1.0, pic(f'_Layer{i}BaseMap', u)[0], rgb(f'_Layer{i}Color'), 'MULTIPLY'))
+            ms = mix(k, ms, pic(f'_Layer{i}MaskMap', u, (0, 0, 1, 1), True)[0]); no = mix(k, no, _normal(nt, d, t.get(f'_Layer{i}BumpMap'), u) or flat)
+        return finish(c, ms, no)
+    if kind == 'Kefir_Settlement_Road':  # asphalt with up to four layers laid over it, each with its own UV layout
+        uv, u0 = _uv(nt, 'UV1'), _uv(nt, 'UV0'); c, ms, no = pic('_BaseMap', uv)[0], pic('_MaskMap', uv, (0, 0, 0, 0), True)[0], _normal(nt, d, t.get('_BumpMap'), uv) or flat
+        size = f('_SpaltMapNoiseTiling', (col.get('_SpaltMapNoiseTiling') or [1])[0]); power = col.get('_SplatMapNoisePower') or (0, 0, 0, 0)
+        a, aa = pic('_SplatMap', u0, white, True); b, ba = pic('_SplatMapNoiseMap', scale(u0, size), white, True)
+        sp = (*split(a), aa) if isinstance(a, bpy.types.NodeSocket) else (1.0,) * 4; ns = (*split(b), ba) if isinstance(b, bpy.types.NodeSocket) else (1.0,) * 4
+        use = [i for i, L in enumerate('RGBA') if L != 'A' or t.get('_LayerABaseMap')]
+        s = {i: M('MULTIPLY', sp[i], M('MULTIPLY_ADD', M('SUBTRACT', ns[i], 1.0), power[i], 2.0), clamp=True) for i in use}
+        total = 0.001
+        for i in use: total = M('ADD', s[i], total)
+        lc, lm, ln, cover, left = (0, 0, 0, 1), (0, 0, 0, 1), None, 0.0, 1.0; alpha = 1.0
+        for i in use:
+            L = 'RGBA'[i]; z = f(f'_Layer{L}Scale', 1); u = _uv(nt, f'UV{i + 2}', (z, z, 0, 0)); p, pa = pic(f'_Layer{L}BaseMap', u)
+            alpha = alpha if L == 'A' else pa; w = M('MULTIPLY', M('DIVIDE', s[i], total), alpha); cover = M('MULTIPLY_ADD', s[i], alpha, cover)
+            lc = mix(w, lc, mix(1.0, p, rgb(f'_Layer{L}Color'), 'MULTIPLY'), 'ADD'); lm = mix(w, lm, pic(f'_Layer{L}MaskMap', u, (0, 0, 0, 0), True)[0], 'ADD')
+            left = M('SUBTRACT', left, w); n = _normal(nt, d, t.get(f'_Layer{L}BumpMap'), u) or flat; ln = mix(w, ln or (0, 0, 0, 1), n, 'ADD')
+        ln = mix(left, ln, flat, 'ADD'); cover = M('MINIMUM', cover, 1.0)
+        return finish(mix(cover, c, lc), mix(cover, ms, lm), mix(cover, no, ln))
+    if kind == 'Kefir_City_Road':  # two worn layers, painted with vertex colours and broken up by a mask laid over the whole city
+        uv = _uv(nt, 'UV0'); vc = _zones(nt); c = pic('_BaseMap', uv)[0]; no = _normal(nt, d, t.get('_BumpMap'), uv) or flat
+        for i in (1, 2):
+            z = col.get(f'_Layer{i}MaskTiling') or (.02, .02); a = pic('_LayersMask', world(z[0], z[1]), white, True)[0]
+            x = M('MULTIPLY', split(a)[i - 1] if isinstance(a, bpy.types.NodeSocket) else 1.0, f(f'_Layer{i}MaskAlpha', 1))
+            k = M('MULTIPLY', vc[i - 1], M('MULTIPLY_ADD', vc[2], M('SUBTRACT', 1.0, x), x, clamp=True))
+            c = mix(k, c, pic(f'_Layer{i}BaseMap', uv)[0]); no = mix(k, no, _normal(nt, d, t.get(f'_Layer{i}BumpMap'), uv) or flat)
+        return finish(c, None, no)
+    if kind == 'Kefir_Decor_SkyscraperSurface':  # rows and columns of panes with a frame round each; the slight tilt of every pane is left out
+        s = nt.nodes.new('ShaderNodeSeparateXYZ'); nx, ny = f('_Columns', 1), f('_Rows', 1); K(_uv(nt, 'UV0', (nx, ny, 0, 0)), s.inputs[0])
+        far = lambda q, n, thick: M('GREATER_THAN', M('SUBTRACT', 1.0, M('ABSOLUTE', M('MULTIPLY_ADD', M('FRACT', s.outputs[q]), 2.0, -1.0))), 1 / max(n * thick, 1e-3))
+        pane = M('MULTIPLY', far(0, nx, f('_FrameThicknessX', 5)), far(1, ny, f('_FrameThicknessY', 5))); two = lambda a, b: M('MULTIPLY_ADD', pane, b - a, a)
+        put('Metallic', two(f('_FrameMetallic'), f('_GlassMetallic', .9))); put('Roughness', two(1 - f('_FrameSmoothness'), 1 - f('_GlassSmoothness', .95)))
+        m.diffuse_color = rgb('_GlassBaseColor'); return finish(mix(pane, rgb('_FrameBaseColor'), rgb('_GlassBaseColor')))
+    if kind == 'Kefir_Decor_Transparent':  # glass with dirt on it; also puddles, cracks and stickers
+        at = lambda k, u='UV0': _uv(nt, u, st.get(k) or (1, 1, 0, 0)); tint, thick = rgb('_Color'), rgb('_OpacityColor')
+        b, a = pic('_BaseMap', at('_BaseMap')); c = mix(1.0, b, mix(a, tint, thick), 'MULTIPLY') if '_BaseMap' in t else thick
+        lw = nt.nodes.new('ShaderNodeLayerWeight'); lw.inputs['Blend'].default_value = .5; rim = M('POWER', lw.outputs['Facing'], max(f('_FresnelPower', 2), .01))
+        dirt = 0.0
+        for k, v, u in (('_DirtTex', f('_DirtIntensity', 1), 'UV0'), ('_GradientTex', f('_GradientIntensity', 1), 'UV1')):
+            if k in t and v: dirt = M('MULTIPLY_ADD', split(pic(k, at(k, u), data=True)[0])[0], v, dirt, clamp=True)
+        if isinstance(dirt, bpy.types.NodeSocket): c = mix(dirt, c, rgb('_DirtColor'), 'ADD')
+        a0 = M('MULTIPLY', a, (col.get('_Color') or white)[3]) if '_BaseMap' in t else (col.get('_Color') or white)[3]
+        put('Alpha', M('MULTIPLY', a0, M('MULTIPLY_ADD', rim, f('_FresnelAlphaIntensity', 1) - 1, 1.0), clamp=True))
+        s = f('_SmoothnessMapIntensity', 1); s = M('MULTIPLY', split(pic('_SmoothnessMap', at('_SmoothnessMap'), data=True)[0])[0], s) if '_SmoothnessMap' in t else s
+        put('Roughness', M('SUBTRACT', 1.0, M('SUBTRACT', s, M('MULTIPLY', dirt, f('_DirtRoughnessIntensity'))), clamp=True))
+        put('Metallic', M('MULTIPLY_ADD', dirt, f('_DirtMetallic') - f('_Metallic'), f('_Metallic')))
+        m.diffuse_color = (*tint[:3], .4); see_through(); return finish(c, None, _normal(nt, d, t.get('_BumpMap'), at('_BumpMap')))
+    if kind == 'Kefir_Decor_Glass_Interior':  # INFERENCE: the game fakes a deep room behind the glass; here its picture sits flat behind the curtains
+        fr = V('FRACTION', _uv(nt, 'UV2')); cell = V('FLOOR', _uv(nt, 'UV3')); z = col.get('_RoomAtlasTiling') or (4, 4)
+        c = pic('_RoomAtlasMap', V('MULTIPLY', V('ADD', cell, fr), (1 / (z[0] or 1), 1 / (z[1] or 1), 0)), (.02, .02, .02, 1))[0]
+        b, a = pic('_CurtainsBaseMap', _uv(nt, 'UV1'), (0, 0, 0, 0)); c = mix(a, c, b); b, a = pic('_GlassBaseMap', _uv(nt, 'UV0'), (0, 0, 0, 0)); c = mix(a, c, b)
+        s = pic('_GlassSmoothMap', _uv(nt, 'UV0'), data=True)[0]; put('Roughness', M('SUBTRACT', 1.0, split(s)[0], clamp=True) if isinstance(s, bpy.types.NodeSocket) else .05)
+        return finish(c)
+    out = next(n for n in nt.nodes if n.type == 'OUTPUT_MATERIAL'); clear = nt.nodes.new('ShaderNodeBsdfTransparent'); nt.nodes.remove(bsdf)
+    if kind == 'Building_Decal_MaskSwitch':  # soft wall shadows: they only darken what is behind
+        b, ba = pic('_DecalsAtlas', _uv(nt, 'UV0'), (0, 0, 0, 0), True); w = 0.0
+        if isinstance(b, bpy.types.NodeSocket):
+            for x, v in zip((*split(b), ba), col.get('_MaskSwitch') or (1, 0, 0, 0)):
+                if v: w = M('MULTIPLY_ADD', x, v, w)
+        vc = nt.nodes.new('ShaderNodeAttribute'); vc.attribute_name = 'VC'
+        K(mix(w, white, mix(M('MULTIPLY', w, .8), vc.outputs['Color'], vc.outputs['Color'], 'OVERLAY')), clear.inputs[0]); K(clear.outputs[0], out.inputs['Surface'])
+    else:  # light cards: light added on top of what is behind
+        s = nt.nodes.new('ShaderNodeSeparateXYZ'); K(_uv(nt, 'UV0'), s.inputs[0]); e, soft = f('_Edge'), f('_EdgeBlend')
+        x = M('SUBTRACT', 1.0, M('ABSOLUTE', M('MULTIPLY_ADD', s.outputs[1], 2.0, -1.0)))
+        glow = nt.nodes.new('ShaderNodeEmission'); add = nt.nodes.new('ShaderNodeAddShader'); c = col.get('_Color') or white; top = max(1.0, *c[:3])
+        K(mix(1.0, pic('_GradientTexture', _uv(nt, 'UV0', st.get('_GradientTexture') or (1, 1, 0, 0)))[0], (*(v / top for v in c[:3]), 1), 'MULTIPLY'), glow.inputs[0])
+        K(M('MULTIPLY', step(x, e - soft, e), top) if soft else M('MULTIPLY', M('GREATER_THAN', x, e - 1e-4), top), glow.inputs[1])
+        K(clear.outputs[0], add.inputs[0]); K(glow.outputs[0], add.inputs[1]); K(add.outputs[0], out.inputs['Surface'])
+    m.diffuse_color = (.5, .5, .5, 0.0); see_through(); _tidy(nt); return m
+
+
+def _spread(nt, d, noise, uv, size, x, lo, hi, power):
+    """How far the second layer has spread: the painted amount, broken up by a noise picture, between two soft edges."""
+    M, V, scale, mix, step = _node_kit(nt)
+    n = _picture(nt, d, noise, scale(uv, size) if size != 1 else uv, data=True)
+    if n:
+        s = nt.nodes.new('ShaderNodeSeparateColor'); nt.links.new(n.outputs['Color'], s.inputs[0]); x = M('MULTIPLY_ADD', s.outputs[0], x, x)
+    else: x = M('MULTIPLY', x, 2.0)
+    k = M('DIVIDE', M('SUBTRACT', x, lo), (hi - lo) or 1e-4, clamp=True)
+    k = M('MULTIPLY', M('MULTIPLY', k, k), M('MULTIPLY_ADD', k, -2.0, 3.0))
+    return M('MULTIPLY', k, power, clamp=True)
+
+
+def _normal(nt, d, file, uv):
+    """The game's normal picture (X in alpha, Y in green) as a usual one."""
+    n = _picture(nt, d, file, uv, data=True)
+    if not n: return None
+    M, V, scale, mix, step = _node_kit(nt)
+    s = nt.nodes.new('ShaderNodeSeparateColor'); nt.links.new(n.outputs['Color'], s.inputs[0]); x, y = M('MULTIPLY', n.outputs['Alpha'], s.outputs[0]), s.outputs[1]
+    a, b = M('MULTIPLY_ADD', x, 2.0, -1.0), M('MULTIPLY_ADD', y, 2.0, -1.0)
+    z = M('SQRT', M('SUBTRACT', 1.0, M('MULTIPLY_ADD', a, a, M('MULTIPLY', b, b)), clamp=True))
+    c = nt.nodes.new('ShaderNodeCombineColor')
+    for q, v in zip(c.inputs, (x, y, M('MULTIPLY_ADD', z, .5, .5))): nt.links.new(v, q)
+    return c.outputs[0]
+
 
 def make_terrain(d, md, m, nt, bsdf):
     """Kefir terrain: 5 ground layers tiled over the world, mixed by a splat map (R,G,B,A = layers 1-4)."""
@@ -372,7 +709,7 @@ def paint_eyes(m):
     N.active = N['RR solid']
 
 
-def make_eyes(ob, n=14):
+def make_eyes(ob, n=14, paint=None):
     """The game's eyeball is a 73 point ball with a small painted iris. Put a smooth ball in the same place, on the same bone."""
     import bmesh
     me = ob.data; at = me.attributes.get('rr_eye')
@@ -402,6 +739,14 @@ def make_eyes(ob, n=14):
     lum = float(iris @ np.array((.2126, .7152, .0722))) if iris is not None else 0
     if lum < .012: iris = np.array((.050, .024, .011))  # painted plain black: very dark brown, so the eye has life
     m = _eye_material(ob.name + ' eyes', [float(x) for x in np.clip(iris, 0, 1)]); m['rr_eye_own'] = [float(x) for x in np.clip(iris, 0, 1)]; me.materials.append(m); slot = len(me.materials) - 1
+    slots = dict.fromkeys('LR', slot)
+    if paint:  # a mark over the eye: that eye is blind, milky and without a pupil
+        px = _pixels(paint)[..., 3]; uv = me.uv_layers[0].data; H, W = px.shape
+        for s, _, _, _, ids in balls:
+            q = np.array([uv[l.index].uv for l in me.loops if l.vertex_index in ids])
+            if px[(q[:, 1] * H).astype(int) % H, (q[:, 0] * W).astype(int) % W].max() > .5:  # the mark covers only the front of the ball
+                bad = _eye_material(ob.name + ' blind eye', (.30, .32, .31)); me.materials.append(bad); slots[s] = len(me.materials) - 1
+                bad.node_tree.nodes['RR pupil'].outputs[0].default_value = 0.0; bad.node_tree.nodes['RR catchlight'].outputs[0].default_value = .35; paint_eyes(bad)
     bm = bmesh.new(); bm.from_mesh(me); bm.verts.ensure_lookup_table()
     gone = set().union(*(q[4] for q in balls)); ball = bm.verts.layers.float_vector.new('rr_ball'); ey = bm.verts.layers.float.get('rr_eye'); de = bm.verts.layers.deform.verify(); lay = bm.loops.layers.uv.active
     bmesh.ops.delete(bm, geom=[bm.verts[i] for i in gone], context='VERTS')
@@ -420,7 +765,7 @@ def make_eyes(ob, n=14):
                 for i in range(n):
                     for j in range(n):
                         q = [at_(i, j), at_(i + 1, j), at_(i + 1, j + 1), at_(i, j + 1)]
-                        f = bm.faces.new(q if sg > 0 else q[::-1]); f.smooth = True; f.material_index = slot
+                        f = bm.faces.new(q if sg > 0 else q[::-1]); f.smooth = True; f.material_index = slots[s]
                         for l in f.loops: b = l.vert[ball]; l[lay].uv = (b.x * .5 + .5, b.z * .5 + .5)
     bm.to_mesh(me); bm.free(); paint_eyes(m)
     return m
@@ -483,12 +828,18 @@ def _repaint():
             except Exception: traceback.print_exc()
 
 
-def set_skin_colour(ao, colour=None, tattoo=None, now=False):
+def face_paint(ao):
+    """Strength of marks and makeup, or None when the character has none."""
+    return next((m.node_tree.nodes['RR face paint strength'].outputs[0].default_value for m in dye_materials(ao) if 'RR face paint strength' in m.node_tree.nodes), None)
+
+
+def set_skin_colour(ao, colour=None, tattoo=None, now=False, paint=None):
     """Head and body together. The picture for solid view follows a moment later, so dragging a colour stays smooth."""
     for m in dye_materials(ao):
         N = m.node_tree.nodes
         if colour is not None: N['RR skin colour'].outputs[0].default_value = (*colour[:3], 1)
         if tattoo is not None and 'RR tattoo strength' in N: N['RR tattoo strength'].outputs[0].default_value = tattoo
+        if paint is not None and 'RR face paint strength' in N: N['RR face paint strength'].outputs[0].default_value = paint
         _REPAINT.add(m.name)
     if now: _repaint(); return
     if bpy.app.timers.is_registered(_repaint): bpy.app.timers.unregister(_repaint)
@@ -513,18 +864,47 @@ def _lashes(meshes):
 
 
 def make_mat(d, md, tag):
+    """One game material. md['how'] says how the game reads each picture: colour or plain numbers, repeating or not."""
+    for k, how in (md.get('how') or {}).items():
+        if im := load_img(d, md['tex'][k]):
+            im['rr_how'] = how
+            if how.startswith('L'): im.colorspace_settings.name = 'Non-Color'
+    m = _make_mat(d, md, tag)
+    for n in m.node_tree.nodes:
+        edge = n.image.get('rr_how', '')[1:] if n.type == 'TEX_IMAGE' and n.image else ''
+        if edge: n.extension = {'C': 'EXTEND', 'M': 'MIRROR'}[edge]
+    return m
+
+
+def _make_mat(d, md, tag):
     name = f'{tag}_{md["name"]}'
     old = bpy.data.materials.get(name)
     if old and old.get('rr_src') == d: return old  # same export: share it; a newer export gets a fresh material
     m = bpy.data.materials.new(name); m.use_nodes = True; m['rr_src'] = d
     nt = m.node_tree; bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED')
+    if 'Road_Terrain_Blend' in md.get('shader', '') and not md.get('terrain') and md['tex'].get('_SplatMap'):  # sand strips laid out like the ground itself
+        one = lambda k, v: md.get('num', {}).get(k, v)  # the plain numbers count; the colour entries of the same name are leftovers
+        md = dict(md, terrain={'layers': [md['tex'].get(f'_Layer{i}BaseMap') for i in range(5)], 'splat': md['tex']['_SplatMap'], 'world': one('_SplatMapWorldSize', 3840),
+                               'origin': [-one('_SplatMapWorldSize', 3840) / 2] * 2, 'tiling': [one(f'_Layer{i}Tiling', 512) for i in range(5)]})
     if md.get('terrain'): return make_terrain(d, md, m, nt, bsdf)
     t = md['tex']
-    base = t.get('_BaseMap') or t.get('_MainTex') or t.get('_BaseColorMap')
+    base = t.get('_BaseMap') or t.get('_MainTex') or t.get('_BaseColorMap') or t.get('_BASE_COLOR_MAP')
     col = md.get('col', {})
-    if '_MainColor' in col and '_DiskColor' in col:  # Rob Run car paint (skin = these colours)
+    known = md.get('shader') or ''  # materials keep settings of shaders they used before: go by the shader where it is known
+    if '_MainColor' in col and '_DiskColor' in col and (not known or 'Vehicle_Paint' in known):  # Rob Run car paint (skin = these colours)
         return car_paint(d, md, m)
     shader = md.get('shader') or ''
+    if '_FrontGlassColor' in col and '_BackGlassColor' in col and (not known or 'Vehicle_Glass' in known): return car_glass(md, m)
+    if kind := surface_kind(md): return game_surface(d, md, m, kind)
+    if kind := other_kind(md): return other_surface(d, md, m, kind)
+    if 'FaceMask_Glass' in shader and md.get('num'):  # visors and lenses: picture x colour, both with their own transparency
+        M, V, scale, mix, step = _node_kit(nt); c = col.get('_Color') or (1, 1, 1, 1); L = nt.links.new
+        if n := _picture(nt, d, base, _uv(nt, 'UV0')):
+            L(mix(1.0, n.outputs['Color'], srgb_lin(c), 'MULTIPLY'), bsdf.inputs['Base Color']); L(M('MULTIPLY', n.outputs['Alpha'], c[3]), bsdf.inputs['Alpha'])
+        else: bsdf.inputs['Base Color'].default_value = srgb_lin(c); bsdf.inputs['Alpha'].default_value = c[3]
+        bsdf.inputs['Metallic'].default_value = md['num'].get('_Metallic', 0); bsdf.inputs['Roughness'].default_value = 1 - md['num'].get('_Smothness', .9)
+        if hasattr(m, 'surface_render_method'): m.surface_render_method = 'BLENDED'
+        _tidy(nt); return m
     if 'Kefir_Decor_Transparent' in shader:  # window glass: tint + opacity in _Color (FACT: game material)
         c = col.get('_Color') or col.get('_OpacityColor') or [0.7, 0.75, 0.8, 0.35]
         bsdf.inputs['Base Color'].default_value = srgb_lin(c)
@@ -555,7 +935,7 @@ def make_mat(d, md, tag):
             if 'Specular IOR Level' in bsdf.inputs: bsdf.inputs['Specular IOR Level'].default_value = 0.1
         return m
     TINTED = ('Kefir_Solid', 'Kefir_City_Solid_Mask_Blend', 'Kefir_Decor_WindAnimated', 'Kefir_Decor_Seafront',
-              'Kefir_Decor_Decal', 'Kefir_Decor_TrafficLights', 'Kefir_Character_Misc')
+              'Kefir_Decor_Decal', 'Kefir_Decor_TrafficLights')
     SEE_THROUGH = ('Kefir_Decor_Bush', 'Kefir_Decor_WindAnimated', 'Tile_GradientPaint', 'Kefir_Decor_Decal', 'Kefir_VFX',
                    'Kefir/Grass')  # FACT 12-20: grass cards rendered as black squares without their alpha
     if any(k in shader for k in ('Building_Decal_MaskSwitch', 'TransitionBillboard', 'StencilCleaner')):
@@ -583,7 +963,7 @@ def make_mat(d, md, tag):
             nt.links.new(n.outputs['Alpha'], bsdf.inputs['Alpha'])
     elif col.get('_BaseColor') or col.get('_Color'):
         bsdf.inputs['Base Color'].default_value = srgb_lin(col.get('_BaseColor') or col.get('_Color'))
-    nrm = t.get('_BumpMap') or t.get('_NormalMap')
+    nrm = t.get('_BumpMap') or t.get('_NormalMap') or t.get('_BUMP_MAP')
     if nrm: _bumps(d, md, nt, bsdf, nrm)
     msk = t.get('_MaskMap')
     if msk and (im := load_img(d, msk)):
@@ -593,7 +973,7 @@ def make_mat(d, md, tag):
         inv = nt.nodes.new('ShaderNodeMath'); inv.operation = 'SUBTRACT'; inv.inputs[0].default_value = 1; inv.location = (-300, 0)
         nt.links.new(n.outputs['Color'], sp.inputs['Color'])
         nt.links.new(sp.outputs[0], bsdf.inputs['Metallic'])
-        smooth = sp.outputs[2] if '_MAS' in msk else sp.outputs[1]  # _MSA = metal/smooth/AO, _MAS = metal/AO/smooth
+        smooth = sp.outputs[2] if '_MAS' in msk and not shader else sp.outputs[1]  # _MSA = metal/smooth/AO, _MAS = metal/AO/smooth
         nt.links.new(smooth, inv.inputs[1])
         if '_SSSMap' in t or '_Skin' in msk:  # skin + eyes: game uses a matcap glint, not real mirror reflections
             inv.use_clamp = True; mr = nt.nodes.new('ShaderNodeMapRange'); mr.location = (-150, 0)
@@ -603,7 +983,7 @@ def make_mat(d, md, tag):
                 if k in bsdf.inputs: bsdf.inputs[k].default_value = 0.3
         else:
             nt.links.new(inv.outputs[0], bsdf.inputs['Roughness'])
-    if 'glass' in md['name'].lower() and not shader:  # no shader info (older exports, vehicles): guess by name
+    if 'glass' in md['name'].lower() and not shader or 'Aim_Glass' in shader:  # no shader info (older exports, vehicles): guess by name
         bsdf.inputs['Transmission Weight'].default_value = 1.0; bsdf.inputs['Roughness'].default_value = 0.05
     _tile(nt, md)
     if is_foliage(shader, md['name']): foliage_shading(m)
@@ -708,15 +1088,21 @@ def build(d, tag):
         m = trs(n); W.append(m if n['parent'] < 0 else W[n['parent']] @ m)
     col = bpy.data.collections.new(tag); bpy.context.scene.collection.children.link(col)
     root = None  # no wrapper empty (Ilm's rule): objects sit loose in their collection
-    out = {'col': col, 'W': W, 'nodes': nodes, 'skin': J.get('skin'), 'tattoo': {k: os.path.join(d, f) for k, f in (J.get('tattoo') or {}).items()}}
+    out = {'col': col, 'W': W, 'nodes': nodes, 'skin': J.get('skin'), 'tattoo': {k: os.path.join(d, f) for k, f in (J.get('tattoo') or {}).items()},
+           'face': {k: os.path.join(d, f) if isinstance(f, str) else f for k, f in (J.get('face') or {}).items()}}
     import re
-    dropped = {'lower LOD name': 0, 'first-person / stencil copy': 0, 'mirrored reflection copy': 0}
+    dropped = {'lower LOD name': 0, 'first-person / stencil copy': 0, 'mirrored reflection copy': 0, 'lamp glow or ground shadow card': 0, 'helper copy (underwater glass, shadow or minimap shape)': 0}
+    helper = re.compile(r'Glass_Underwater|Shadowcaster|^MapLayer')  # drawn by the game in special cases only
+    lone = all(helper.search(m or '') for n in nodes if 'mesh' in n for m in n.get('mats', []))
     for i, n in enumerate(nodes):
         if 'mesh' not in n: continue
         if re.search(r'_lod[1-9]$', n['name'], re.I): dropped['lower LOD name'] += 1; continue  # keep the best LOD only
         if 'DoubleRenderer' in n['name']: dropped['mirrored reflection copy'] += 1; continue  # Rob Run SSR helper, drawn flipped under the car
         mn = [m or '' for m in n.get('mats', [])]
         if mn and all(('FPV' in m or 'Stencil' in m) for m in mn): dropped['first-person / stencil copy'] += 1; continue
+        if mn and all(any(k in (J['mats'].get(m) or {}).get('shader', '') for k in ('Vehicle_Lamp', 'Vehicle_BlobShadow')) for m in mn):
+            dropped['lamp glow or ground shadow card'] += 1; continue
+        if mn and not lone and all(helper.search(m) for m in mn): dropped['helper copy (underwater glass, shadow or minimap shape)'] += 1; continue
         ck = (n['mesh'], tuple(n.get('mats', [])))
         try: cached = MCACHE.get(ck) if not (n.get('skinned') or n.get('attach')) else None; cached and cached.name
         except ReferenceError: cached = None
@@ -737,17 +1123,29 @@ def build(d, tag):
             li = np.zeros(len(me.loops), int); me.loops.foreach_get('vertex_index', li)
             u = uv[li].copy(); u[:, 1] = u[:, 1]  # unity uv origin bottom-left like blender
             lay.data.foreach_set('uv', u.ravel())
-        if 'uv2' in A.files:  # layout of the tattoo sheet
+        want = set().union(*(mesh_layers(J['mats'][m]) for m in mn if m in J['mats'])) if mn else set()
+        if 'num' not in next((J['mats'][m] for m in mn if m in J['mats']), {}): want = {'UV1', 'UV2', 'UV3', 'VC'}  # exports from before 0.8
+        if J.get('tattoo'): want.add('UV2')
+        if 'uv1' in A.files and 'UV1' in want:  # car cabin and scratches
+            lay1 = me.uv_layers.new(name='UV1')
+            li1 = np.zeros(len(me.loops), int); me.loops.foreach_get('vertex_index', li1)
+            lay1.data.foreach_set('uv', A['uv1'][li1].ravel())
+        if 'uv2' in A.files and 'UV2' in want:  # tattoos, glow, dirt
             lay2 = me.uv_layers.new(name='UV2')
             li2 = np.zeros(len(me.loops), int); me.loops.foreach_get('vertex_index', li2)
             lay2.data.foreach_set('uv', A['uv2'][li2].ravel())
-        if 'uv3' in A.files:  # car print (livery) UVs: Kefir_Vehicle_Paint reads the print on UV3
+        for q in ('4', '5'):  # more road layers
+            if 'uv' + q in A.files and 'UV' + q in want:
+                lx = me.uv_layers.new(name='UV' + q); lix = np.empty(len(me.loops), np.int64); me.loops.foreach_get('vertex_index', lix); lx.data.foreach_set('uv', A['uv' + q][lix].ravel())
+        if 'uv3' in A.files and 'UV3' in want:  # car print (livery) UVs: Kefir_Vehicle_Paint reads the print on UV3
             lay3 = me.uv_layers.new(name='UV3')
             li3 = np.zeros(len(me.loops), int); me.loops.foreach_get('vertex_index', li3)
             lay3.data.foreach_set('uv', A['uv3'][li3].ravel())
-        if 'vc' in A.files:  # vehicle paint zones (raw values, no colour management)
+        if 'vc' in A.files and 'VC' in want:  # paint zones and second layers (raw values, no colour management)
             ca = me.color_attributes.new('VC', 'FLOAT_COLOR', 'POINT')
             ca.data.foreach_set('color', (A['vc'].astype(np.float32) / 255).ravel())
+        elif 'VC' in want and len(v):  # the game reads white where a mesh has no colours
+            me.color_attributes.new('VC', 'FLOAT_COLOR', 'POINT').data.foreach_set('color', np.ones(len(v) * 4, np.float32))
         me.polygons.foreach_set('material_index', fmat)
         if 'n' in A.files:
             nn = A['n'].astype(np.float64) @ C3.T
@@ -884,16 +1282,17 @@ def rig(info, tag):
         ob.matrix_world = mw
     try: join_neck([ob for ob, *_ in sk])
     except Exception: traceback.print_exc()
-    unify_skin([ob for ob, *_ in sk], info.get('skin'), info.get('tattoo'))
+    unify_skin([ob for ob, *_ in sk], info.get('skin'), info.get('tattoo'), info.get('face'))
     polish_skin([ob for ob, *_ in sk], [ob for ob, _ in info.get('attach', [])])
     parts = [ob for ob, *_ in sk] + [ob for ob, _ in info.get('attach', [])]
+    face = info.get('face') or {}; blind = load_img(*os.path.split(face['paint'])) if face.get('blind') else None
     for ob in parts: ob['rr part'] = 1  # an outfit swap replaces these and leaves the user's own objects alone
     try: _lashes(parts)
     except Exception: traceback.print_exc()
     for ob in parts:
         try:
             if ob.type != 'MESH': continue
-            if 'head' in ob.name.lower() and ob.data.attributes.get('rr_eye'): make_eyes(ob)
+            if 'head' in ob.name.lower() and ob.data.attributes.get('rr_eye'): make_eyes(ob, paint=blind)
             elif 'hair' in ob.name.lower(): _loose_hairs(ob)
         except Exception: traceback.print_exc()
     for m in {m for ob in parts if ob.type == 'MESH' for m in ob.data.materials if m and m.use_nodes}:  # the picture solid view shows
@@ -1204,7 +1603,7 @@ def _join_tone(m, meshes, lin, gate):
     return np.median(got, axis=0) if len(got) > 5 else None
 
 
-def unify_skin(meshes, colour=None, tattoo=None):
+def unify_skin(meshes, colour=None, tattoo=None, face=None):
     """Bring the body's skin to the tone of the head and keep what is painted in the texture (lips, blush, shading)."""
     mats = {m for ob in meshes for m in ob.data.materials
             if m and m.use_nodes and any(k in m.name.lower() for k in ('body', 'head', 'naked'))}
@@ -1255,12 +1654,21 @@ def unify_skin(meshes, colour=None, tattoo=None):
             return n.outputs[0]
         q = math('DIVIDE', sep.outputs[1], sep.outputs[0]); w = math('DIVIDE', sep.outputs[2], sep.outputs[1])
         fac = ramp(msa.outputs['Alpha'], 0.3, 0.6); no_eye = math('SUBTRACT', 1.0, _attr(nt, 'rr_eye')); bare = math('MULTIPLY', fac, no_eye)
-        face = math('MULTIPLY', bare, ramp(q, 0.92, 0.98, True))  # with the lips, which RR skin leaves out; without teeth
+        whole = math('MULTIPLY', bare, ramp(q, 0.92, 0.98, True))  # with the lips, which RR skin leaves out; without teeth
         for x in (ramp(q, 0.17, 0.22), ramp(q, 0.92, 0.98, True), ramp(w, 0.35, 0.5), no_eye): fac = math('MULTIPLY', fac, x)
         out = mix('MIX', fac, src, even.outputs[2]); out.name = 'RR skin'
         # FACT: the game multiplies the skin with the skin colour, then with the ink of the tattoos
         dye = N.new('ShaderNodeRGB'); dye.name = 'RR skin colour'; dye.label = 'Skin colour'; dye.outputs[0].default_value = srgb_lin(colour) if colour else (1, 1, 1, 1)
-        out = mix('MULTIPLY', face if head else fac, out.outputs[2], dye.outputs[0])
+        out = mix('MULTIPLY', whole if head else fac, out.outputs[2], dye.outputs[0])
+        # FACT: marks and makeup lie over the coloured skin, under the ink
+        if head and face and os.path.exists(face.get('paint') or ''):
+            t = N.new('ShaderNodeTexImage'); t.name = 'RR face paint'; t.label = 'Marks and makeup'; t.image = load_img(*os.path.split(face['paint'])); t.extension = 'EXTEND'
+            power = N.new('ShaderNodeValue'); power.name = 'RR face paint strength'; power.label = 'Marks and makeup strength'; power.outputs[0].default_value = 1.0
+            on = math('MULTIPLY', power.outputs[0], no_eye); out = mix('MIX', math('MULTIPLY', t.outputs['Alpha'], on), out.outputs[2], t.outputs['Color'])
+            nm = next((x for x in N if x.type == 'NORMAL_MAP' and x.inputs['Color'].links), None)
+            if nm and os.path.exists(face.get('normal') or ''):
+                b = N.new('ShaderNodeTexImage'); b.label = 'Bumps of the mark'; b.image = load_img(*os.path.split(face['normal'])); b.image.colorspace_settings.name = 'Non-Color'; b.extension = 'EXTEND'
+                K.new(mix('MIX', math('MULTIPLY', b.outputs['Alpha'], on), nm.inputs['Color'].links[0].from_socket, b.outputs['Color']).outputs[2], nm.inputs['Color'])
         sheet = (tattoo or {}).get('head' if head else 'body')
         sheet = sheet if sheet and any(m in list(o.data.materials) and 'UV2' in o.data.uv_layers for o in meshes) else None
         if sheet and os.path.exists(sheet):
@@ -1271,6 +1679,7 @@ def unify_skin(meshes, colour=None, tattoo=None):
         K.new(out.outputs[2], bsdf.inputs['Base Color'])
         try:
             _solid_skin(m, raw.node.image if raw.node.type == 'TEX_IMAGE' else None, msa.image, tone, fit, keep, meshes)
+            if N.get('RR face paint') and N.get('RR solid'): _solid_paint(m, N['RR face paint'].image)
             if N.get('RR tattoo') and N.get('RR solid'): _solid_ink(m, meshes, N['RR tattoo'].image, msa.image, raw.node.image, head)
         except Exception: traceback.print_exc()
 
@@ -1328,6 +1737,12 @@ def _picture_node(m, role, px):
     """A picture kept with the material for repainting solid view; the shader does not use it."""
     h, w = px.shape[:2]; img = bpy.data.images.new(f'{m.name} {role}', w, h, alpha=True); img.alpha_mode = 'CHANNEL_PACKED'; img.pixels.foreach_set(px.astype(np.float32).ravel()); img.update(); img.pack()
     n = m.node_tree.nodes.new('ShaderNodeTexImage'); n.image = img; n.name = 'RR ' + role; n.label = 'Solid view only'; n.location = (-1300, 1000); return n
+
+
+def _solid_paint(m, paint):
+    """Marks and makeup at the size of the solid view picture."""
+    w, h = m.node_tree.nodes['RR solid'].image.size; a = _pixels(paint)
+    _picture_node(m, 'solid paint', a[np.arange(h) * a.shape[0] // h][:, np.arange(w) * a.shape[1] // w])
 
 
 def _dye_mask(m, w, h):
@@ -1399,17 +1814,20 @@ def _paint_solid(m):
     """Bring the solid view picture in line with the skin colour and the tattoos set on the material."""
     N = m.node_tree.nodes; n, dye = N.get('RR solid'), N.get('RR skin colour')
     if not n or not n.image or not dye: return
-    c = np.array(dye.outputs[0].default_value[:3], np.float32); s = N.get('RR solid source'); ink = N.get('RR solid ink')
+    c = np.array(dye.outputs[0].default_value[:3], np.float32); s = N.get('RR solid source'); ink = N.get('RR solid ink'); face = N.get('RR solid paint')
     if not s:
-        if c.min() > .999: return
+        if c.min() > .999 and not face: return
         px = _pixels(n.image); px[..., 3] = _dye_mask(m, *n.image.size); s = _picture_node(m, 'solid source', px)
     # the pictures have 256 steps: tables are ten times faster than the formulas
     to_lin = _lin_a(np.arange(256, dtype=np.float32) / 255).astype(np.float32); to_srgb = _srgb(np.arange(65536, dtype=np.float32) / 65535).astype(np.float32)
     lin = lambda a: to_lin[(a * 255 + .5).astype(np.uint8)]
     px = _pixels(s.image); h, w = px.shape[:2]; out = np.ones_like(px); k = px[..., 3]
     power = N['RR tattoo strength'].outputs[0].default_value if ink else 0; inks = _pixels(ink.image) if power else None
+    show = N['RR face paint strength'].outputs[0].default_value if face else 0; paint = _pixels(face.image) if show else None
+    if show and paint.shape[:2] != (h, w): paint = paint[np.arange(h) * paint.shape[0] // h][:, np.arange(w) * paint.shape[1] // w]
     for i in range(3):
         v = lin(px[..., i]) * (1 + k * (c[i] - 1))
+        if show: v += (lin(paint[..., i]) - v) * paint[..., 3] * show
         if power: v *= 1 + (lin(inks[..., i]) - 1) * power
         out[..., i] = to_srgb[(np.clip(v, 0, 1) * 65535 + .5).astype(np.uint16)]
     if tuple(n.image.size) != (w, h): n.image.scale(w, h)

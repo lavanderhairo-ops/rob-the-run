@@ -66,6 +66,27 @@ def texture_st(M):
     return out
 
 
+def picture_info(T):
+    """How the game reads a picture: S = colour, L = plain numbers; C = the edge goes on instead of repeating, M = mirrored."""
+    wrap = getattr(getattr(T, 'm_TextureSettings', None), 'm_WrapU', 0)
+    return ('L' if getattr(T, 'm_ColorSpace', 1) == 0 else 'S') + {1: 'C', 2: 'M', 3: 'M'}.get(wrap, '')
+
+
+def shader_info(M):
+    """What the game draws a material with: shader name, its number settings, and whether its alpha cuts holes."""
+    out = {}
+    try:
+        sh = M.m_Shader.deref().read()
+        out['shader'] = getattr(getattr(sh, 'm_ParsedForm', None), 'm_Name', None) or getattr(sh, 'm_Name', '')
+    except Exception: pass
+    num = dict(M.m_SavedProperties.m_Floats)
+    out['num'] = {k: round(float(v), 6) for k, v in num.items()}
+    words = list(getattr(M, 'm_ValidKeywords', None) or []) + str(getattr(M, 'm_ShaderKeywords', '') or '').split()
+    if '_ALPHATEST_ON' in words or num.get('_AlphaClip') == 1 or num.get('_StableAlphaClipping') == 1:
+        out['cutout'] = num.get('_Cutoff', 0.5)
+    return out
+
+
 def gun_skin(path, objects):
     """Some skin versions of a gun (SkinCenter_X_M1_T2) carry no material: the game puts it on at run time.
     Its textures are in the gun's own bundle: X_type02_paint01_BaseMap / _MSA / _Normal."""
@@ -178,7 +199,8 @@ def build_character(JOB, assets):
         preview_textures.mkdir(parents=True, exist_ok=True)
     preview_maps = ('_BaseMap', '_MainTex', '_BaseColorMap')
     skin_color, tattoos = look_tool.chosen(JOB)
-    if skin_color or tattoos: preview_maps += ('_MaskMap',)  # its alpha says where the skin is
+    face = look_tool.face_choice(JOB)
+    if skin_color or tattoos or face: preview_maps += ('_MaskMap',)  # its alpha says where the skin is
     t0 = time.time()
 
     BASE = {'m': ('Assets/Content/Character/Man/Player_Man.prefab', PLAYER_BUNDLE),
@@ -222,7 +244,7 @@ def build_character(JOB, assets):
         return f.objects[int(path)]
 
 
-    nodes, meshes, mats, texdone = [], {}, {}, set()
+    nodes, meshes, mats, texdone, how = [], {}, {}, {}, {}
 
 
     def tex(t):
@@ -241,9 +263,11 @@ def build_character(JOB, assets):
                 return str(path)
             T = t.read()
         except Exception: return None
+        o = t.deref(); own = (o.assets_file.name, o.path_id)
         fn = re.sub(r'[^A-Za-z0-9_.-]', '_', T.m_Name) + '.png'
+        if texdone.get(fn, own) != own: fn = f'{fn[:-4]}_{o.path_id & 0xffffffff:x}.png'  # another picture with the same name
         if fn not in texdone:
-            try: T.image.save(os.path.join(od, fn)); texdone.add(fn)
+            try: T.image.save(os.path.join(od, fn)); texdone[fn] = own; how[fn] = picture_info(T)
             except Exception as e: print('tex fail', T.m_Name, e); return None
         return fn
 
@@ -259,6 +283,7 @@ def build_character(JOB, assets):
                 if f: d['tex'][k] = f
             for k, v in M.m_SavedProperties.m_Colors: d['col'][k] = [v.r, v.g, v.b, v.a]
             if st := texture_st(M): d['st'] = st
+            if not preview_textures: d.update(shader_info(M)); d['how'] = {k: how[f] for k, f in d['tex'].items() if f in how}
             mats[n] = d
         return n
 
@@ -277,7 +302,9 @@ def build_character(JOB, assets):
         arr = {'v': np.array(h.m_Vertices, np.float32).reshape(nv, -1)[:, :3]}
         if h.m_Normals is not None and len(h.m_Normals): arr['n'] = np.array(h.m_Normals, np.float32).reshape(nv, -1)[:, :3]
         if h.m_UV0 is not None and len(h.m_UV0): arr['uv'] = np.array(h.m_UV0, np.float32).reshape(nv, -1)[:, :2]
-        if tattoos and h.m_UV2 is not None and len(h.m_UV2): arr['uv2'] = np.array(h.m_UV2, np.float32).reshape(nv, -1)[:, :2]  # layout of the tattoo sheet
+        if (tattoos or not preview_textures) and h.m_UV2 is not None and len(h.m_UV2): arr['uv2'] = np.array(h.m_UV2, np.float32).reshape(nv, -1)[:, :2]  # layout of the tattoo sheet
+        if not preview_textures and h.m_Colors is not None and len(h.m_Colors):  # second layers of bags and gear
+            c = np.array(h.m_Colors, np.float32).reshape(nv, -1)[:, :4]; arr['vc'] = (c if c.max() > 1.5 else c * 255).clip(0, 255).astype(np.uint8)
         for i, t in enumerate(tris): arr[f't{i}'] = np.array(t, np.int32).reshape(-1, 3)
         skinned = bool(M.m_BindPose) and h.m_BoneIndices is not None and len(h.m_BoneIndices)
         if skinned:
@@ -575,6 +602,9 @@ def build_character(JOB, assets):
                 temp = kept.with_suffix(f'.{os.getpid()}.writing'); sheet.save(temp, format='PNG', compress_level=1); temp.replace(kept)
         scene['tattoo'] = look_tool.save_sheets(sheet, tattoos, od, 2048 if preview_textures else None)
         print('tattoos', sorted(tattoos), flush=True)
+    if face:
+        scene['face'] = look_tool.save_face(face, od, preview_textures)
+        print('face', face, flush=True)
 
     with open(os.path.join(od, 'scene.json'), 'w', encoding='utf-8') as output:
         json.dump(scene, output)

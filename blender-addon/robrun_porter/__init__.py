@@ -1,4 +1,4 @@
-bl_info = {"name": "Rob The Run", "author": "Ilm", "version": (0, 7, 4), "blender": (4, 2, 0),
+bl_info = {"name": "Rob The Run", "author": "Ilm", "version": (0, 8, 0), "blender": (4, 2, 0),
            "location": "3D View > Sidebar > Rob Run",
            "category": "Import-Export", "description": "Receives Rob Run models and characters from the Rob The Run app"}
 
@@ -98,7 +98,7 @@ def _replace_parts(old, info, tag, parts=None):
     """Swap the character's meshes on an existing rig; its pose and animation stay."""
     tmp = lib.rig(info, tag)
     _copy_missing_bones(tmp, old)  # FACT 12-20: a gun added in the app hangs on WeaponSubJoint, which the old rig lacked
-    look, skin, colour = lib.eye_look(old), lib.skin_look(old), lib.skin_colour(old)
+    look, skin, colour, paint = lib.eye_look(old), lib.skin_look(old), lib.skin_colour(old), lib.face_paint(old)
     for ob in list(old.children):
         if ob.type == 'MESH': bpy.data.objects.remove(ob, do_unlink=True)
     cols = old.users_collection
@@ -117,6 +117,7 @@ def _replace_parts(old, info, tag, parts=None):
     if look: lib.set_eyes(old, *look)  # a chosen eye colour stays
     if skin: lib.set_skin(old, *skin)
     _keep_colour(old, old, colour, json.loads(old.get('rr_job') or '{}'), parts)
+    if paint is not None: lib.set_skin_colour(old, paint=paint)
     data = tmp.data
     for c in list(bpy.data.collections):
         if tag in c.name and not c.all_objects: bpy.data.collections.remove(c)
@@ -172,6 +173,7 @@ def _swap_rigged(old, info, tag, parts):
     if look: lib.set_eyes(new, *look)
     if skin: lib.set_skin(new, *skin)
     _keep_colour(old, new, lib.skin_colour(old), before, parts)
+    if (paint := lib.face_paint(old)) is not None: lib.set_skin_colour(new, paint=paint)
     ad = old.animation_data
     if ad and ad.action:
         new.animation_data_create(); act, slot = ad.action, getattr(ad, 'action_slot', None); new.animation_data.action = act
@@ -432,6 +434,7 @@ class RRP_PT_panel(bpy.types.Panel):
                 for n in SKINS: g.operator('robrun.skin_colour', text='', icon_value=_skin_icon(n)).name = n
                 col.prop(rig, 'rr_skin_colour', text='Tint')
                 if colour[1] is not None: col.prop(rig, 'rr_tattoo', text='Tattoos', slider=True)
+                if lib.face_paint(rig) is not None: col.prop(rig, 'rr_face_paint', text='Marks and makeup', slider=True)
             col.prop(rig, 'rr_skin_detail', text='Pores', slider=True); col.prop(rig, 'rr_skin_shine', text='Shine', slider=True)
 
 
@@ -444,6 +447,8 @@ def register():
     bpy.types.Object.rr_skin_shine = bpy.props.FloatProperty(name='Shine', description='Oily shine on the skin', min=0, max=4, soft_max=3, **_skin_prop(1))
     bpy.types.Object.rr_skin_colour = bpy.props.FloatVectorProperty(name='Skin tint', description='The skin is multiplied with this colour. White = as painted', subtype='COLOR', size=3, min=0, max=1, **_colour_prop(0))
     bpy.types.Object.rr_tattoo = bpy.props.FloatProperty(name='Tattoos', description='How strong the tattoos show. Pick which ones in the app', min=0, max=1, **_colour_prop(1))
+    bpy.types.Object.rr_face_paint = bpy.props.FloatProperty(name='Marks and makeup', description='How strong scars and makeup show. Pick which ones in the app', min=0, max=1,
+                                                             get=lambda ao: lib.face_paint(ao) or 0.0, set=lambda ao, v: lib.set_skin_colour(ao, paint=v))
     bpy.utils.register_class(RRP_Preferences)
     bpy.utils.register_class(RRP_OT_skin)
     bpy.utils.register_class(RRP_OT_eyes)
@@ -470,4 +475,4 @@ def unregister():
     if _icons is not None:
         bpy.utils.previews.remove(_icons); _icons = None
     for n in ('rr_eye_iris', 'rr_eye_pupil', 'rr_eye_glint'): delattr(bpy.types.Material, n)
-    for n in ('rr_skin_detail', 'rr_skin_shine', 'rr_skin_colour', 'rr_tattoo'): delattr(bpy.types.Object, n)
+    for n in ('rr_skin_detail', 'rr_skin_shine', 'rr_skin_colour', 'rr_tattoo', 'rr_face_paint'): delattr(bpy.types.Object, n)

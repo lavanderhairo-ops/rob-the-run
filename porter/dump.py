@@ -4,7 +4,7 @@ import UnityPy, glob, json, sys, re, os
 import numpy as np
 from UnityPy.helpers.MeshHelper import MeshHandler
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from charbuild import gun_skin, texture_st
+from charbuild import gun_skin, picture_info, shader_info, texture_st
 
 out, target, filt = sys.argv[1], sys.argv[2], sys.argv[3]
 files = sorted({f for g in sys.argv[4:] for f in glob.glob(g)})
@@ -63,31 +63,40 @@ rt = (comp(root, 'Transform') or comp(root, 'RectTransform')) if scene_roots is 
 while rt is not None and rt.m_Father and rt.m_Father.m_PathID:
     rt = rt.m_Father.read()
 rx = re.compile(filt) if filt else None
-nodes, meshes, mats, texdone = [], {}, {}, set()
+nodes, meshes, mats, texdone, matdone, how = [], {}, {}, {}, {}, {}
+def file_key(p):
+    """Names are not unique (LonghornTitan_BaseMap exists per car body): tell objects apart by file and id."""
+    try: return (p.deref().assets_file.name, p.m_PathID)
+    except Exception: return ('', p.m_PathID)
 def tex(t):
     if not t or not t.m_PathID: return None
     try: T = t.read()
     except Exception: return None
-    fn = T.m_Name + '.png'
-    if fn not in texdone:
-        try: T.image.save(f'{od}/{fn}'); texdone.add(fn)
+    key = file_key(t)
+    if key not in texdone:
+        fn = T.m_Name + '.png'
+        if fn.lower() in {f.lower() for f in texdone.values()}: fn = f'{T.m_Name}_{t.m_PathID & 0xffffffff:x}.png'  # another texture has this name
+        try: T.image.save(f'{od}/{fn}'); texdone[key] = fn; how[fn] = picture_info(T)
         except Exception as e: print('tex fail', T.m_Name, e); return None
-    return fn
+    return texdone[key]
 def mat(p):
     if not p or not p.m_PathID: return None
     try: M = p.read()
     except Exception as e: print('missing mat', e); return None
-    n = M.m_Name
-    if n not in mats:
-        d = {'name': n, 'tex': {}, 'col': {}}
+    key = file_key(p)
+    if key not in matdone:
+        n = M.m_Name if M.m_Name not in mats else f'{M.m_Name}_{p.m_PathID & 0xffffffff:x}'
+        matdone[key] = n
+        d = {'name': n, 'tex': {}, 'col': {}, **shader_info(M)}
         for k, v in M.m_SavedProperties.m_TexEnvs:
             f = tex(v.m_Texture)
             if f: d['tex'][k] = f
+        d['how'] = {k: how[f] for k, f in d['tex'].items()}
         for k, v in M.m_SavedProperties.m_Colors:
             d['col'][k] = [v.r, v.g, v.b, v.a]
         if st := texture_st(M): d['st'] = st
         mats[n] = d
-    return n
+    return matdone[key]
 def mesh(p, tf_paths=None):
     M = p.read(); pid = getattr(p, 'm_PathID', None) or p.path_id; key = f'{M.m_Name}_{pid & 0xffffffff:x}'
     if key in meshes: return key
@@ -97,7 +106,11 @@ def mesh(p, tf_paths=None):
     arr = {'v': np.array(h.m_Vertices, np.float32).reshape(nv, -1)[:, :3]}
     if h.m_Normals is not None and len(h.m_Normals): arr['n'] = np.array(h.m_Normals, np.float32).reshape(nv, -1)[:, :3]
     if h.m_UV0 is not None and len(h.m_UV0): arr['uv'] = np.array(h.m_UV0, np.float32).reshape(nv, -1)[:, :2]
+    if getattr(h, 'm_UV1', None) is not None and len(h.m_UV1): arr['uv1'] = np.array(h.m_UV1, np.float32).reshape(nv, -1)[:, :2]  # car cabin and scratches
+    if getattr(h, 'm_UV2', None) is not None and len(h.m_UV2): arr['uv2'] = np.array(h.m_UV2, np.float32).reshape(nv, -1)[:, :2]  # glow and dirt pictures
     if getattr(h, 'm_UV3', None) is not None and len(h.m_UV3): arr['uv3'] = np.array(h.m_UV3, np.float32).reshape(nv, -1)[:, :2]  # car print (livery) UVs
+    for q in (4, 5):  # more road layers
+        if getattr(h, f'm_UV{q}', None) is not None and len(getattr(h, f'm_UV{q}')): arr[f'uv{q}'] = np.array(getattr(h, f'm_UV{q}'), np.float32).reshape(nv, -1)[:, :2]
     if h.m_Colors is not None and len(h.m_Colors):  # vehicle paint zones live in vertex colours
         c = np.array(h.m_Colors, np.float32).reshape(nv, -1)[:, :4]
         arr['vc'] = (c if c.max() > 1.5 else c * 255).clip(0, 255).astype(np.uint8)

@@ -86,7 +86,7 @@ public partial class MainWindow : Window
         Pick(slot => slot is "head" or "bag");  // these decide which beards and keychains are listed
         FillParts(true);
         Pick(slot => slot is not ("head" or "bag"));
-        SetLook(job.Skin, job.Tattoos);
+        SetLook(job.Skin, job.Tattoos, job.Mark, job.Makeup, job.Lips, job.Eyes);
         HeldSearch.Clear();
         ClipSearch.Clear();
         FillHeld(false);
@@ -398,6 +398,7 @@ public partial class MainWindow : Window
             return;
         binding = true;
         gender = rig;
+        ShowLookState();
         string prefix = gender == "m" ? "Man_" : "Woman_";
         string? clip = Value(AnimationChoice);
         string? equivalent = clip == null ? null : Regex.Replace(clip, "^(Man|Woman)_", prefix);
@@ -441,7 +442,7 @@ public partial class MainWindow : Window
         HeldSearch.Clear();
         ClipSearch.Clear();
         FullClip.IsChecked = false;
-        SetLook(null, null);
+        SetLook(null, null, null, null, null, null);
         FillParts(false);
         FillHeld(false);
         FillClips(keep: false);
@@ -466,26 +467,34 @@ public partial class MainWindow : Window
     CharacterJob Job(bool whole) => new(gender, slots.Values.Select(Value).OfType<string>().ToArray(),
         Value(Held), Value(AnimationChoice), whole && Value(AnimationChoice) != null,
         Value(AnimationChoice) != null && !(whole && Value(AnimationChoice) != null) ? (int)FrameSlider.Value : null,
-        Skin: skin, Tattoos: tattoos.Count > 0 ? tattoos.ToArray() : null);
+        Skin: skin, Tattoos: tattoos.Count > 0 ? tattoos.ToArray() : null, Mark: mark, Makeup: MakeupOn ? makeup : null,
+        Lips: MakeupOn ? lips : null, Eyes: MakeupOn ? eyes : null);
 
-    // ---- skin color and tattoos. Kept apart from the lists, which arrive a moment after the window opens.
+    // ---- skin color, tattoos, scars and makeup. Kept apart from the lists, which arrive a moment after the window opens.
     string? skin;
     readonly SortedSet<int> tattoos = new();
+    int? mark, makeup;
+    int lips, eyes;
+    bool MakeupOn => gender == "f" && makeup != null;  // the game has makeup for women only
 
     async Task LoadLooksAsync()
     {
         try
         {
-            var (skins, inks) = await library.LooksAsync();
+            var looks = await library.LooksAsync();
             if (closed)
                 return;
             bool was = binding;
             binding = true;
             var plain = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0xC9, 0xCD, 0xD2));
-            Skin.ItemsSource = skins.Prepend(new SkinChoice(null, "As painted in the game files", plain)).ToArray();
-            Tattoos.ItemsSource = inks;
+            Skin.ItemsSource = looks.Skins.Prepend(new SkinChoice(null, "As painted in the game files", plain)).ToArray();
+            Tattoos.ItemsSource = looks.Tattoos;
+            Marks.ItemsSource = looks.Marks;
+            Makeup.ItemsSource = looks.Makeup;
+            Lips.ItemsSource = looks.Lips;
+            Eyes.ItemsSource = looks.Eyes;
             binding = was;
-            SetLook(skin, tattoos.ToArray());
+            SetLook(skin, tattoos.ToArray(), mark, makeup, lips, eyes);
         }
         catch (OperationCanceledException) { }
         catch (Exception problem)
@@ -495,7 +504,7 @@ public partial class MainWindow : Window
         }
     }
 
-    void SetLook(string? color, int[]? chosen)
+    void SetLook(string? color, int[]? chosen, int? scar, int? style, int? lipColor, int? eyeColor)
     {
         bool was = binding;
         binding = true;
@@ -507,12 +516,22 @@ public partial class MainWindow : Window
         Tattoos.SelectedItems.Clear();
         foreach (var item in Tattoos.Items.OfType<Choice>().Where(t => tattoos.Contains(int.Parse(t.Value!))))
             Tattoos.SelectedItems.Add(item);
-        ShowTattooCount();
+        (mark, makeup, lips, eyes) = (scar, style, lipColor ?? 0, eyeColor ?? 0);
+        Marks.SelectedItem = Marks.Items.OfType<Choice>().FirstOrDefault(c => c.Value == $"{mark}");
+        Makeup.SelectedItem = Makeup.Items.OfType<Choice>().FirstOrDefault(c => c.Value == $"{makeup}");
+        Lips.SelectedItem = Lips.Items.OfType<SkinChoice>().FirstOrDefault(c => c.Key == $"{lips}");
+        Eyes.SelectedItem = Eyes.Items.OfType<SkinChoice>().FirstOrDefault(c => c.Key == $"{eyes}");
+        ShowLookState();
         binding = was;
     }
 
-    void ShowTattooCount()
+    void ShowLookState()
     {
+        MarkClear.IsEnabled = mark != null;
+        MarkSection.Header = mark != null ? $"Marks (Scar {mark:00})" : "Marks";
+        MakeupSection.Visibility = gender == "f" ? Visibility.Visible : Visibility.Collapsed;
+        MakeupClear.IsEnabled = MakeupColors.IsEnabled = makeup != null;
+        MakeupSection.Header = makeup != null ? $"Makeup ({makeup})" : "Makeup";
         TattooClear.IsEnabled = tattoos.Count > 0;
         TattooSection.Header = tattoos.Count > 0 ? $"Tattoos ({tattoos.Count})" : "Tattoos";
     }
@@ -524,19 +543,36 @@ public partial class MainWindow : Window
         skin = (Skin.SelectedItem as SkinChoice)?.Key;
         tattoos.Clear();
         tattoos.UnionWith(Tattoos.SelectedItems.OfType<Choice>().Select(t => int.Parse(t.Value!)));
-        ShowTattooCount();
+        static int? Number(string? key) => int.TryParse(key, out int n) ? n : null;
+        mark = Number((Marks.SelectedItem as Choice)?.Value);
+        makeup = Number((Makeup.SelectedItem as Choice)?.Value);
+        lips = Number((Lips.SelectedItem as SkinChoice)?.Key) ?? 0;
+        eyes = Number((Eyes.SelectedItem as SkinChoice)?.Key) ?? 0;
+        ShowLookState();
         _ = UpdateCharacterAsync();
     }
 
     void ClearTattoos(object sender, RoutedEventArgs e)
     {
-        SetLook(skin, null);
+        SetLook(skin, null, mark, makeup, lips, eyes);
+        _ = UpdateCharacterAsync();
+    }
+
+    void ClearMark(object sender, RoutedEventArgs e)
+    {
+        SetLook(skin, tattoos.ToArray(), null, makeup, lips, eyes);
+        _ = UpdateCharacterAsync();
+    }
+
+    void ClearMakeup(object sender, RoutedEventArgs e)
+    {
+        SetLook(skin, tattoos.ToArray(), mark, null, lips, eyes);
         _ = UpdateCharacterAsync();
     }
 
     void AllTattoos(object sender, RoutedEventArgs e)
     {
-        SetLook(skin, Tattoos.Items.OfType<Choice>().Select(t => int.Parse(t.Value!)).ToArray());
+        SetLook(skin, Tattoos.Items.OfType<Choice>().Select(t => int.Parse(t.Value!)).ToArray(), mark, makeup, lips, eyes);
         _ = UpdateCharacterAsync();
     }
 

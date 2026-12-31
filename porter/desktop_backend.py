@@ -92,6 +92,10 @@ def skin(vertices, normals, mesh, bones, by_id, pose, fallback):
 def surface(directory, mat):
     color = mat.get("col", {})
     textures = mat.get("tex", {})
+    if "Vehicle_Glass" in mat.get("shader", ""):
+        return b"", np.clip((color.get("_FrontGlassColor") or [.2, .2, .2])[:3], 0, 1)
+    if done := flat_picture(directory, mat):
+        return str(done).encode("utf-8"), np.ones(3)
     texture = next((textures[k] for k in ("_BaseMap", "_MainTex", "_BaseColorMap")
                     if textures.get(k)), "")
     path = directory / texture
@@ -99,27 +103,89 @@ def surface(directory, mat):
     return (str(path) if path.is_file() else "").encode("utf-8"), np.clip(tint[:3], 0, 1)
 
 
-def paint_zones(mat, mesh, faces, name):
-    """Rob Run car paint: split by the vertex-colour zones (see the add-on's car_paint): painted panels get
-    _MainColor, chrome bits _AntichromeColor; tyres, plastics and rims keep the texture."""
-    col = mat.get("col", {})
-    if "vc" not in mesh or "_MainColor" not in col or "_DiskColor" not in col:
+def paint_zones(directory, mat, mesh, faces, name):
+    """Rob Run car paint: split by the vertex-colour zones (see the add-on's car_paint) -> [(name, faces, colour, print)].
+    Tyres, plastics and the engine keep the texture; with a colour the zone is flat, with a print it has the livery on it."""
+    col, num, vc = mat.get("col", {}), mat.get("num", {}), mesh.get("vc")
+    if vc is None or "_MainColor" not in col or "_DiskColor" not in col or "Vehicle_Paint" not in mat.get("shader", "Vehicle_Paint"):
         return [(name, faces)]
-    vc = mesh["vc"][faces].astype(np.float32).mean(axis=1) / 255
-    r, b = vc[:, 0], vc[:, 2]
-    paint = (r >= 0.7) & (r < 0.9) & (b >= 0.5)
-    chrome = (b >= 0.7) & (b < 0.9) & ~paint
-    rest = ~(paint | chrome)
-    out = []
-    if rest.any(): out.append((name, faces[rest]))
-    if paint.any(): out.append((name, faces[paint], col["_MainColor"]))
-    if chrome.any(): out.append((name, faces[chrome], col.get("_AntichromeColor", [0.1, 0.1, 0.1])))
+    r, g, b = (vc[faces].astype(np.float32).mean(axis=1) / 255)[:, :3].T
+    second = r < .1
+    hull = r < .9
+    if num.get("_MoldingsFromHull"):
+        hull |= (g >= .7) & (g < .9)
+    zones = [(hull & ~second, "_MainColor"), (hull & second, "_SubColor" if "_SubColor" in col else "_MainColor"),
+             (~hull & (b < .1), "_DiskColor"), (~hull & (b >= .7) & (b < .9), "_AntichromeColor")]
+    out, left = [], np.ones(len(faces), bool)
+    for where, key in zones:
+        where = where & left
+        left &= ~where
+        if not where.any():
+            continue
+        art = None
+        if key in ("_MainColor", "_SubColor") and "uv3" in mesh and num.get("_UsingPrint", 1) and (
+                num.get("_ApplyPrintWithoutMask") or not num.get("_ApplyPrintOnSubcolor") or key == "_MainColor"):
+            art = livery(directory, mat, col[key], key)
+        out.append((name, faces[where], col.get(key) or [.1, .1, .1], art))
+    if left.any():
+        out.append((name, faces[left]))
     return out
+
+
+def livery(directory, mat, color, key):
+    """The car's print on its paint -> picture file, or None when it has no print."""
+    source = directory / (mat.get("tex", {}).get("_PrintMap") or "?")
+    if not source.is_file():
+        return None
+    from PIL import Image
+    target = directory / f"{safe_name(mat['name'])}{key}.preview.png"
+    if not target.is_file():
+        image = Image.open(source).convert("RGBA")
+        image.thumbnail((1024, 1024))
+        under = Image.new("RGBA", image.size, tuple(int(255 * min(max(c, 0), 1) + .5) for c in color[:3]) + (255,))
+        Image.alpha_composite(under, image).convert("RGB").save(target, compress_level=1)
+    return target
+
+
+def safe_name(name):
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", name)
+
+
+def flat_picture(directory, mat):
+    """Walls and props the game tints through a mask: the finished colours as one picture. The formulas are the add-on's
+    (lib.game_surface), without the second layer that is painted into the mesh. None: the plain texture will do."""
+    sh, col, tex, num = mat.get("shader", ""), mat.get("col", {}), mat.get("tex", {}), mat.get("num", {})
+    solid = sh.endswith("Kefir_Solid")
+    split = solid and num.get("_Mode") == 4 or "Solid_Mask_Blend" in sh or "PropsBreakAnimation" in sh and "Glass" not in sh
+    if not (split or solid or "WindAnimated" in sh) or not num or not tex.get("_MaskMap"):
+        return None
+    from PIL import Image
+    target = directory / f"{safe_name(mat['name'])}.preview.png"
+    if target.is_file():
+        return target
+    linear = look_tool.linear
+    paint = lambda k: linear(np.clip(np.array((col.get(k) or (1, 1, 1))[:3], np.float32), 0, 1))
+    mask = Image.open(directory / tex["_MaskMap"]).convert("RGBA")
+    mask.thumbnail((512, 512))
+    base = Image.open(directory / tex["_BaseMap"]).convert("RGBA").resize(mask.size) if tex.get("_BaseMap") else Image.new("RGBA", mask.size, "white")
+    m, px = np.asarray(mask, np.float32) / 255, np.asarray(base, np.float32) / 255
+    c, first, second = linear(px[..., :3]), paint("_BaseColor"), paint("_BaseColorSecondary" if solid or "Wind" in sh else "_Base_Color_A")
+    if split:
+        c = c * (1 + m[..., 2:3] * (first - 1))
+        c = c * (1 + m[..., 3:] * (second - 1))
+    else:
+        c = c * (first + m[..., 3:] * (second - first))
+    out = np.where(c <= .0031308, c * 12.92, 1.055 * np.maximum(c, 1e-9) ** (1 / 2.4) - .055)
+    out = np.dstack([out, px[..., 3:] if mat.get("cutout") is not None or "Wind" in sh else np.ones_like(px[..., 3:])])
+    Image.fromarray((np.clip(out, 0, 1) * 255 + .5).astype(np.uint8)).save(target, compress_level=1)
+    return target
 
 
 def make_preview(directory, target, daylight_skin=False, frame=0):
     scene = read_json(directory / "scene.json")
     nodes = scene["nodes"]
+    helper = re.compile("Glass_Underwater|Shadowcaster|^MapLayer")  # drawn by the game in special cases only
+    lone = all(helper.search(m or "") for n in nodes if "mesh" in n for m in n.get("mats", []))
     local, world, meshes = [], [], {}
     for i, node in enumerate(nodes):
         matrix = trs(node["p"], node["r"], node["s"])
@@ -128,7 +194,9 @@ def make_preview(directory, target, daylight_skin=False, frame=0):
         world.append(world[parent] @ matrix if parent >= 0 else matrix)
         materials = [m or "" for m in node.get("mats", [])]
         if ("mesh" in node and not re.search(r"_lod[1-9]\d*$", node["name"], re.I)
-                and not (materials and all("FPV" in m or "Stencil" in m for m in materials))):
+                and "DoubleRenderer" not in node["name"]  # a car's upside-down copy for floor reflections
+                and not (materials and all("FPV" in m or "Stencil" in m or not lone and helper.search(m) or re.search("Vehicle_(Lamp|BlobShadow)", scene["mats"].get(m, {}).get("shader", ""))
+                                           for m in materials))):
             with np.load(directory / (node["mesh"] + ".npz"), allow_pickle=False) as archive:
                 meshes[i] = {key: archive[key] for key in archive.files}
     character = scene.get("character")
@@ -167,9 +235,11 @@ def make_preview(directory, target, daylight_skin=False, frame=0):
                 keep = ((faces >= 0) & (faces < len(vertices))).all(axis=1)
                 faces = faces[keep]
                 if len(faces):
-                    groups.extend(paint_zones(scene["mats"].get(name, {}), mesh, faces, name))
+                    groups.extend(paint_zones(directory, scene["mats"].get(name, {}), mesh, faces, name))
             if not groups:
                 continue
+            printed = [g for g in groups if len(g) > 3 and g[3]]  # liveries have a layout of their own
+            groups = [g for g in groups if not (len(g) > 3 and g[3])]
             layers = []
             for name, faces, *flat in groups if scene.get("tattoo") and "uv2" in mesh else ():
                 mat = scene["mats"].get(name, {})
@@ -182,8 +252,9 @@ def make_preview(directory, target, daylight_skin=False, frame=0):
             stream.write(packed.tobytes())
             for name, faces, *flat in groups:
                 texture, tint = surface(directory, scene["mats"].get(name, {}))
-                if scene.get("skin") and look_tool.is_skin(name, scene["mats"].get(name, {})):
-                    texture = look_tool.tinted(directory, name, scene["mats"][name], scene["skin"]).encode("utf-8")
+                paint = (scene.get("face") or {}).get("paint")
+                if (scene.get("skin") or paint and "head" in name.lower()) and look_tool.is_skin(name, scene["mats"].get(name, {})):
+                    texture = look_tool.tinted(directory, name, scene["mats"][name], scene.get("skin") or (1, 1, 1), paint).encode("utf-8")
                 if flat:  # a car paint zone: one flat colour
                     texture, tint = b"", np.clip(flat[0][:3], 0, 1)
                 stream.write(struct.pack("<II3f", faces.size, len(texture), *tint))
@@ -192,6 +263,18 @@ def make_preview(directory, target, daylight_skin=False, frame=0):
                 stream.write(texture)
                 stream.write(faces.astype("<i4").tobytes())
             count += 1
+            for name, faces, color, art in printed:
+                o = scene["mats"][name].get("col", {}).get("_PrintOffset") or (0, 0, 1, 1)
+                place = (mesh["uv3"] * o[2:] + o[:2]) * [1, -1] + [0, 1]
+                stream.write(struct.pack("<II", len(vertices), 1))
+                stream.write(np.c_[packed[:, :6], place].astype("<f4").tobytes())
+                texture = str(art).encode("utf-8")
+                stream.write(struct.pack("<II3f", faces.size, len(texture), 1, 1, 1))
+                if daylight_skin:
+                    stream.write(struct.pack("<f", 1))
+                stream.write(texture)
+                stream.write(faces.astype("<i4").tobytes())
+                count += 1
             for texture, faces in layers:  # the ink lies half a millimetre above the skin
                 place = mesh["uv2"] * [1, -1] + [0, 1]
                 stream.write(struct.pack("<II", len(vertices), 1))
@@ -248,8 +331,8 @@ def prepare(source, cache, action, payload, build_preview=None):
         index = read_json(paths.DATA / "index.json")
         item = index["items"][payload]
         key = re.sub(r"[^A-Za-z0-9_.-]+", "_", item["path"])[-120:]
-        # "export4": raise it when dump.py writes something new (4 = texture scale, gun skins), so old exports are not reused.
-        fingerprint = hashlib.sha256((json.dumps(item, sort_keys=True) + "export4").encode()).hexdigest()[:16]
+        # "export6": raise it when dump.py writes something new (5 = shader settings, UV1; 6 = how pictures are read, more UV layouts), so old exports are not reused.
+        fingerprint = hashlib.sha256((json.dumps(item, sort_keys=True) + "export6").encode()).hexdigest()[:16]
         key = f"{key[:80]}_{fingerprint}"
         folder = out / key
         if not ((folder / ".complete").is_file() and (folder / "scene.json").is_file()):
@@ -290,8 +373,8 @@ def prepare(source, cache, action, payload, build_preview=None):
         fingerprint = hashlib.sha256(json.dumps(job, sort_keys=True).encode()).hexdigest()[:16]
         want_preview = action != "character-export"
         fast_preview = action in ("character-preview", "character-preview-legacy")
-        prefix = {"character-preview": "character_preview_v6_", "character-preview-legacy": "character_preview_v2_",
-                  "character-export": "character_v4_"}
+        prefix = {"character-preview": "character_preview_v7_", "character-preview-legacy": "character_preview_v2_",
+                  "character-export": "character_v5_"}
         folder = out / (prefix.get(action, "character_v1_") + fingerprint)
         if not ((folder / ".complete").is_file() and (folder / "scene.json").is_file()):
             spec = out / (folder.name + ".job.json")

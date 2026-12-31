@@ -19,9 +19,9 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import paths
-from charbuild import texture_st
+from charbuild import picture_info, shader_info, texture_st
 
-INDEX_VERSION = 8
+INDEX_VERSION = 10
 # Unity's built-in meshes live in 'unity default resources', not in the game bundles (path ids are Unity's).
 BUILTIN_MESHES = {10202: "Cube", 10206: "Cylinder", 10207: "Sphere", 10208: "Capsule", 10209: "Plane", 10210: "Quad"}
 # half-sizes (x, y, z) of each built-in mesh, for the area boxes
@@ -181,6 +181,27 @@ def builtin_cube():
 # Anything else that fails to export is a PROBLEM and is reported to the user, never dropped silently.
 TEXTURE_KEYS = ("_BaseMap", "_MainTex", "_BaseColorMap", "_BumpMap", "_NormalMap", "_MaskMap",
                 "_BASE_COLOR_MAP", "_BUMP_MAP", "_GlassBaseMap")
+
+
+def extra_maps(shader, num):
+    """Pictures beyond the usual three that the add-on uses, by what the game's shader does with them."""
+    keys = []
+    if shader.endswith("Kefir_Solid"):
+        if num.get("_Mode") in (1, 2): keys += ["_BlendNoise"]
+        if num.get("_Mode") == 1: keys += ["_Layer1BaseMap", "_Layer1MaskMap", "_Layer1BumpMap"]
+        if num.get("_SupportGrunge"): keys += ["_GrungeMap"]
+        if num.get("_SupportEmission"): keys += ["_EmissionMap"]
+    elif "Settlement_Blend" in shader: keys = ["_BlendNoise", "_AlphaNoise", "_Layer1BaseMap", "_Layer1MaskMap", "_Layer1BumpMap"]
+    elif "Mask_Blend" in shader: keys = ["_Details_Mask"]
+    elif "WindAnimated" in shader or "PropsBreakAnimation" in shader: keys = ["_EmissionMap"]
+    elif "Settlement_Road" in shader or "City_Road" in shader:
+        return {f"_Layer{i}{k}" for i in "01234RGBA" for k in ("BaseMap", "MaskMap", "BumpMap")} | {"_SplatMap", "_SplatMapNoiseMap", "_LayersMask"}
+    elif "Decor_Transparent" in shader: keys = ["_DirtTex", "_GradientTex", "_SmoothnessMap"]
+    elif "Glass_Interior" in shader: keys = ["_RoomAtlasMap", "_CurtainsBaseMap", "_GlassSmoothMap"]
+    elif "Gradient_Linear" in shader: keys = ["_GradientTexture"]
+    elif "Decal_MaskSwitch" in shader: keys = ["_DecalsAtlas"]
+    elif "Kefir_Vehicle_Paint" in shader: keys = ["_PrintMap", "_Interior_Map", "_InteriorMap", "_NoisesMap"]
+    return set(keys)
 BY_DESIGN = ("hidden object", "disabled renderer", "shadow-only renderer", "blob shadow", "lower LOD copy",
              "mesh filled in at run time")
 UNSUPPORTED = ("Light", "ParticleSystem", "ReflectionProbe", "Terrain", "SpriteRenderer", "TextMesh")
@@ -487,6 +508,7 @@ class MapCache:
         self._env = None
         self.lock = threading.RLock()  # the warm-up thread and exports share one UnityPy environment
         self.mats = {}
+        self.how = {}
         self.colors = {}
 
     @property
@@ -525,6 +547,12 @@ class MapCache:
                 arr["n"] = np.array(h.m_Normals, np.float32).reshape(nv, -1)[:, :3]
             if h.m_UV0 is not None and len(h.m_UV0):
                 arr["uv"] = np.array(h.m_UV0, np.float32).reshape(nv, -1)[:, :2]
+            for i in range(1, 6):  # further layouts: glow, dirt, car prints, road layers
+                if (uv := getattr(h, f"m_UV{i}", None)) is not None and len(uv):
+                    arr[f"uv{i}"] = np.array(uv, np.float32).reshape(nv, -1)[:, :2]
+            if h.m_Colors is not None and len(h.m_Colors):  # where second layers and paint go
+                c = np.array(h.m_Colors, np.float32).reshape(nv, -1)[:, :4]
+                arr["vc"] = np.clip(c * (255 if c.max(initial=0) <= 1.0 else 1) + .5, 0, 255).astype(np.uint8)
             for i, t in enumerate(h.get_triangles()):
                 arr[f"t{i}"] = np.array(t, np.int32).reshape(-1, 3)
             tmp = stem.with_name(stem.name + f".{os.getpid()}.npz")
@@ -539,8 +567,11 @@ class MapCache:
             obj = ptr.deref()
             ref = (obj.assets_file.name, obj.path_id)
             path = self.textures / (ref_name(ref, obj.peek_name()) + ".png")
+            if str(path) not in self.how:
+                picture = obj.read()
+                self.how[str(path)] = picture_info(picture)
             if not path.is_file():
-                image = obj.read().image
+                image = picture.image
                 tmp = path.with_name(path.stem + f".{os.getpid()}.png")
                 image.save(tmp, compress_level=1)
                 tmp.replace(path)
@@ -557,8 +588,10 @@ class MapCache:
             m = lookup(self.env, ref).read()
             name = ref_name(ref, m.m_Name)
             d = {"name": m.m_Name, "tex": {}, "col": {}}
+            d.update(shader_info(m))
+            floats, more = dict(m.m_SavedProperties.m_Floats), extra_maps(d.get("shader", ""), d["num"])
             for k, v in m.m_SavedProperties.m_TexEnvs:
-                if k in TEXTURE_KEYS or re.fullmatch(r"_Layer[0-4]BaseMap|_SplatMap", k):
+                if k in TEXTURE_KEYS or k in more or re.fullmatch(r"_Layer[0-4]BaseMap|_SplatMap", k):
                     if (f := self.texture(v.m_Texture)):
                         d["tex"][k] = f
             # Shaders that name their maps differently: hand them to the add-on under the usual names.
@@ -567,16 +600,9 @@ class MapCache:
                     d["tex"][want] = next((d["tex"][a] for a in alts if a in d["tex"]), None) or d["tex"].get(want)
                     if d["tex"][want] is None:
                         del d["tex"][want]
-            try:
-                sh = m.m_Shader.deref().read()
-                d["shader"] = getattr(getattr(sh, "m_ParsedForm", None), "m_Name", None) or getattr(sh, "m_Name", "?")
-            except Exception:
-                d["shader"] = "?"
+            d["how"] = {k: self.how[f] for k, f in d["tex"].items() if f in self.how}
+            d.setdefault("shader", "?")
             d["has_maps"] = sorted(k for k, v in m.m_SavedProperties.m_TexEnvs if v.m_Texture.m_PathID)
-            floats = dict(m.m_SavedProperties.m_Floats)
-            keywords = list(getattr(m, "m_ValidKeywords", None) or []) + str(getattr(m, "m_ShaderKeywords", "") or "").split()
-            if "_ALPHATEST_ON" in keywords or floats.get("_AlphaClip") == 1 or floats.get("_StableAlphaClipping") == 1:
-                d["cutout"] = floats.get("_Cutoff", 0.5)  # alpha-tested in the game: the base map's alpha cuts holes
             if "_SplatMap" in d["tex"] and "_Layer0BaseMap" in d["tex"]:  # Kefir terrain: 5 ground layers mixed by a splat map
                 world = floats.get("_SplatMapWorldSize", 1600.0)
                 d["terrain"] = {"layers": [d["tex"].get(f"_Layer{i}BaseMap") for i in range(5)],
@@ -710,7 +736,7 @@ def crop_ground(stem, matrix, rect, target):
     for k in list(arr):
         if re.fullmatch(r"t\d+", k):
             arr[k] = new_index[arr[k]].astype(np.int32)
-        elif k in ("v", "n", "uv"):
+        elif k in ("v", "n", "uv", "uv1", "uv2", "uv3", "uv4", "uv5", "vc"):
             arr[k] = arr[k][used]
     np.savez(str(target) + ".npz", **arr)
     return str(target)
@@ -850,7 +876,7 @@ def _export(source, cache, job, folder, key, index, store):
     for node in out:
         for mn in node.get("mats", []):
             d = mats.get(mn)
-            if d and d.get("has_maps") and not d["tex"].get("_BaseMap") and not d.get("terrain") and not re.search(r"glass|water|decal|light|solid", d["shader"] + d["name"], re.I):
+            if d and d.get("has_maps") and not d["tex"].get("_BaseMap") and not d.get("terrain") and not re.search(r"glass|water|decal|light|solid|gradient", d["shader"] + d["name"], re.I):
                 flat[d["shader"]] = flat.get(d["shader"], 0) + 1
     report["flat"] = flat
     text = report_text(report, len(chosen))
